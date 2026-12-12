@@ -7,6 +7,7 @@ Runs on either:
   - Windows PC:   python server.py --port 8090 --pi-host <PI_IP>
 """
 import argparse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -41,6 +42,9 @@ SENS_RE = re.compile(
 class EspBridge:
     """Thread-safe background serial bridge to esp32_line_follower.ino."""
 
+    DRIVE_PERIOD = 0.1
+    DRIVE_LEASE = 0.7
+
     def __init__(self, port, baud=115200):
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
@@ -66,13 +70,21 @@ class EspBridge:
         self.yaw = None
         self.listeners = []          # har bir qabul qilingan qator shu funksiyalarga uzatiladi
 
+        # Qo'lda haydash: brauzer buyrug'i kechiksa ham ESP32 ga M,... bir tekis boradi
+        self.drive_lock = threading.Lock()
+        self.drive = None              # (id, "M,l,r", amal qilish muddati)
+        self._ended_drives = deque(maxlen=16)
+        self.drive_filter = None       # cmd -> xabar bo'lsa, oldinga yurish taqiqlangan (LiDAR)
+
     def start(self):
         self.running = True
         self._thread = threading.Thread(target=self._run, name="esp-bridge", daemon=True)
         self._thread.start()
+        threading.Thread(target=self._drive_loop, name="esp-drive", daemon=True).start()
 
     def stop(self):
         self.running = False
+        self.end_drive()
         try:
             self.send("S")
         except Exception:
@@ -103,6 +115,44 @@ class EspBridge:
                 self.ser = None
         with self.lock:
             self.connected = False
+
+    def set_drive(self, drive_id, cmd):
+        """Bosib turilgan tugma: buyruq DRIVE_LEASE soniya amal qiladi va DRIVE_PERIOD da takrorlanadi."""
+        with self.drive_lock:
+            if drive_id in self._ended_drives:
+                return True, "Eskirgan buyruq"     # STOP dan keyin yetib kelgan kechikkan M,...
+            if self.drive is not None and self.drive[0] != drive_id:
+                self._ended_drives.append(self.drive[0])   # yangi tugma eskisini bekor qiladi
+            first = self.drive is None or self.drive[1] != cmd
+            self.drive = (drive_id, cmd, time.monotonic() + self.DRIVE_LEASE)
+            return self.send(cmd) if first else (self.connected, "OK" if self.connected else "ESP32 ulanmagan")
+
+    def pause_drive(self):
+        """Joriy tugmani to'xtatadi, lekin id ni bekor qilmaydi: yo'l ochilsa davom etadi."""
+        with self.drive_lock:
+            self.drive = None
+
+    def end_drive(self, drive_id=None):
+        with self.drive_lock:
+            if drive_id:
+                self._ended_drives.append(drive_id)
+            if self.drive is not None:
+                self._ended_drives.append(self.drive[0])
+            self.drive = None
+
+    def _drive_loop(self):
+        while self.running:
+            time.sleep(self.DRIVE_PERIOD)
+            with self.drive_lock:
+                if self.drive is None:
+                    continue
+                if time.monotonic() > self.drive[2]:
+                    self.drive = None              # brauzer bilan aloqa uzildi
+                    self.send("S")
+                elif self.drive_filter is not None and self.drive_filter(self.drive[1]):
+                    self.send("M,0,0")             # tugma bosilgan, lekin oldinda to'siq paydo bo'ldi
+                else:
+                    self.send(self.drive[1])
 
     def _add_log(self, msg):
         line = time.strftime("%H:%M:%S ") + msg
@@ -181,7 +231,8 @@ class EspBridge:
 
             ser = None
             try:
-                ser = serial.Serial(port, self.baud, timeout=0.2, write_timeout=0.5)
+                # exclusive: portni kinect-robot ham ochsa, ikkisi bir-birining buyrug'ini buzadi
+                ser = serial.Serial(port, self.baud, timeout=0.2, write_timeout=0.5, exclusive=True)
                 time.sleep(1.6)
                 ser.reset_input_buffer()
                 with self.write_lock:
@@ -243,6 +294,108 @@ class EspBridge:
             }
 
 
+class LidarGuard:
+    """LiDAR masofasi -> tezlik koeffitsiyenti (0 / 0.5 / 1), yur-to'xta tebranishisiz.
+
+    - 3 kadr medianasi: bitta shovqinli kadr robotni to'xtatmaydi;
+    - gisterezis: to'xtash darhol, qayta yurish esa yo'l chegaradan HYST metr ortiq
+      ochilib, RELEASE_S soniya shunday tursa;
+    - Kinect ~0.8 m dan yaqinni ko'rmaydi: yaqinlashgan to'siq kadrdan "yo'qolsa",
+      bu yo'l ochildi degani emas (blind ulushi bo'yicha aniqlanadi).
+    """
+
+    HYST = 0.20
+    RELEASE_S = 0.6
+    FAR = 99.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.hist = deque(maxlen=3)
+        self.scale = 1.0
+        self.reason = "Tayyor"
+        self.last_seq = None
+        self._up_since = None
+        self._near_t = -1e9
+        self._base_blind = 0.40
+
+    @staticmethod
+    def _living(st):
+        best = None
+        for d in st.get("objects") or []:
+            if d.get("group") not in ("tirik", "living"):
+                continue
+            ld = d.get("fwd") if d.get("fwd") is not None else d.get("dist")
+            if ld is None or ld <= 0 or (d.get("x") is not None and abs(float(d["x"])) > 0.45):
+                continue
+            if best is None or float(ld) < best[1]:
+                best = (d.get("uz") or d.get("name") or "odam", float(ld))
+        return best
+
+    def _level(self, front, cliff, living, hidden, stop_d, slow_d, margin):
+        # max_range (4 m) dan oshib ketmasin, aks holda cheklov hech qachon bo'shamaydi
+        def lim(v):
+            return min(v + margin, 3.9)
+
+        if front < lim(stop_d) or cliff < lim(stop_d + 0.15):
+            return 0.0, f"TO'SIQ/CHUQURLIK ({min(front, cliff):.2f} m) — to'xtatildi"
+        if hidden:
+            return 0.0, "To'siq juda yaqin (Kinect ko'rmaydigan zona) — to'xtatildi"
+        if living < lim(1.2):
+            return 0.0, f"Oldinda {self.living_name} ({living:.2f} m) — kutyapti"
+        if front < lim(slow_d):
+            return 0.5, f"Oldinda to'siq ({front:.2f} m) — sekinlashdi"
+        if living < lim(2.2):
+            return 0.5, f"Oldinda {self.living_name} ({living:.2f} m) — sekinlashdi"
+        return 1.0, f"Yo'l ochiq ({front:.2f} m)"
+
+    living_name = "odam"
+
+    def update(self, st, stop_d, slow_d, now):
+        seq = st.get("seq")
+        if seq is not None:
+            if seq < 0 or seq == self.last_seq:     # yangi chuqurlik kadri yo'q
+                return self.scale
+            self.last_seq = seq
+
+        def num(key, default):
+            v = st.get(key)
+            return default if v is None else float(v)
+
+        liv = self._living(st)
+        if liv:
+            self.living_name = liv[0]
+        self.hist.append((num("front", 4.0), num("cliff", 4.0), liv[1] if liv else self.FAR, num("blind", 0.0)))
+        mid = (len(self.hist) - 1) // 2
+        front, cliff, living, blind = [sorted(v)[mid] for v in zip(*self.hist)]
+
+        if front < slow_d:
+            self._near_t = now
+        elif self.scale >= 1.0 and now - self._near_t > 2.0 and blind < 0.7:
+            self._base_blind += 0.05 * (blind - self._base_blind)
+        recently_near = self.scale < 1.0 or now - self._near_t < 2.0
+        hidden = blind >= 0.85 or (recently_near and blind > max(0.70, self._base_blind + 0.10))
+
+        args = (front, cliff, living, hidden, stop_d, slow_d)
+        level, reason = self._level(*args, 0.0)
+        if level < self.scale:
+            self.scale, self.reason, self._up_since = level, reason, None
+            return self.scale
+        up, up_reason = self._level(*args, self.HYST)
+        if up > self.scale:
+            if self._up_since is None:
+                self._up_since = now
+            if now - self._up_since >= self.RELEASE_S:
+                self.scale, self.reason, self._up_since = up, up_reason, None
+            else:
+                self.reason = "Yo'l bo'shayapti — tasdiqlanmoqda"
+        else:
+            self._up_since = None
+            self.reason = reason if level == self.scale else up_reason
+        return self.scale
+
+
 class KinectPoller:
     """Polls KinectRobotPi /status and optionally guards ESP32 line mode."""
 
@@ -264,6 +417,9 @@ class KinectPoller:
         self.slow_dist = 1.50
         self.guard_scale = 1.0
         self.guard_reason = "Tayyor"
+        self.guard = LidarGuard()
+        self.user_scale = 1.0         # SEKIN 50% / TO'LIQ 100% tugmalari
+        self._sync_lock = threading.RLock()
         self._last_sent_scale = None
         self._last_sent_t = 0.0
         self.auto_rgb = True
@@ -275,24 +431,18 @@ class KinectPoller:
             return f"http://{self.pi_host}:{self.pi_port}"
 
     def configure(self, data):
-        restore_full = False
         with self.lock:
             if "pi_host" in data and str(data["pi_host"]).strip():
                 self.pi_host = str(data["pi_host"]).strip()
             if "pi_port" in data:
                 self.pi_port = max(1, min(65535, int(data["pi_port"])))
             if "guard_enabled" in data:
-                new_g = bool(data["guard_enabled"])
-                if self.guard_enabled and not new_g and self.guard_scale < 0.99:
-                    restore_full = True
-                self.guard_enabled = new_g
-                self._last_sent_scale = None
+                self.guard_enabled = bool(data["guard_enabled"])
             if "stop_dist" in data:
                 self.stop_dist = max(0.3, min(3.0, float(data["stop_dist"])))
             if "slow_dist" in data:
                 self.slow_dist = max(self.stop_dist + 0.1, min(4.0, float(data["slow_dist"])))
-        if restore_full:
-            self.esp.send("SLOW,1.00")
+        self.sync_speed()
 
     def start(self):
         self.running = True
@@ -328,69 +478,72 @@ class KinectPoller:
                     f"bloklandi. Orqaga (S) yoki burilish (A/D) mumkin.")
         return None
 
+    def command(self, cmd):
+        """Foydalanuvchi buyrug'i. Tezlikka oid buyruqlar LiDAR himoyasi bilan birlashtiriladi,
+        shunda GO yoki SLOW himoyaning to'xtatishini bekor qilib yubormaydi."""
+        cmd = (cmd or "").strip()
+        with self._sync_lock:
+            if cmd in ("GO", "LINE"):
+                if time.time() - self.last_ok_t > 2.0:
+                    self.guard.reset()          # Kinect yo'q: eski masofa bo'yicha bloklamaymiz
+                self.user_scale = 1.0
+                # Proshivka GO da tezlikni 1.0 ga qaytaradi - cheklovni shu zahoti birga yuboramiz
+                scale = self._target_scale()
+                res = self.esp.send("GO\nSLOW,%.2f" % scale)
+                if res[0]:
+                    self._last_sent_scale, self._last_sent_t = scale, time.time()
+                return res
+            if cmd.startswith("SLOW,"):
+                try:
+                    self.user_scale = max(0.0, min(1.0, float(cmd[5:])))
+                except ValueError:
+                    return False, "Noto'g'ri SLOW qiymati"
+                scale = self._target_scale()
+                res = self.esp.send("SLOW,%.2f" % scale)
+                if res[0]:
+                    self._last_sent_scale, self._last_sent_t = scale, time.time()
+                return res
+        return self.esp.send(cmd)
+
+    def _target_scale(self):
+        return min(self.user_scale, self.guard.scale if self.guard_enabled else 1.0)
+
+    def sync_speed(self):
+        """Yagona joy: foydalanuvchi tezligi va himoyadan eng kichigini ESP32 ga yuboradi."""
+        with self._sync_lock:
+            esp_snap = self.esp.snapshot()
+            if not esp_snap["connected"] or esp_snap["mode"] not in ("LINE", "JUNCTION"):
+                self._last_sent_scale = None
+                return
+            scale = self._target_scale()
+            now = time.time()
+            if self._last_sent_scale != scale or (scale < 1.0 and now - self._last_sent_t > 1.0):
+                ok, _ = self.esp.send("SLOW,%.2f" % scale)
+                if ok:
+                    self._last_sent_scale, self._last_sent_t = scale, now
+
     def _update_guard(self, st):
         with self.lock:
-            enabled = self.guard_enabled
-            stop_d = self.stop_dist
-            slow_d = self.slow_dist
+            enabled, stop_d, slow_d = self.guard_enabled, self.stop_dist, self.slow_dist
+        if st:
+            with self._sync_lock:
+                self.guard.update(st, stop_d, slow_d, time.time())
+        self.sync_speed()
+
         esp_snap = self.esp.snapshot()
-
+        shown = 1.0
         if not enabled:
-            with self.lock:
-                self.guard_scale = 1.0
-                self.guard_reason = "Himoya o'chirilgan"
-            return
-
-        if not st or not esp_snap["connected"]:
-            with self.lock:
-                self.guard_scale = 1.0
-                self.guard_reason = "Kinect yoki ESP32 kutilmoqda"
-            return
-
-        if esp_snap["mode"] not in ("LINE", "JUNCTION"):
-            with self.lock:
-                self.guard_scale = 1.0
-                self.guard_reason = f"Kutishda ({esp_snap['mode']})"
-            self._last_sent_scale = None
-            return
-
-        front = float(st.get("front", 4.0))
-        cliff = float(st.get("cliff", 4.0))
-        living = None
-        for d in st.get("objects", []):
-            if d.get("group") in ("tirik", "living"):
-                ld = d.get("fwd") if d.get("fwd") is not None else d.get("dist")
-                if ld is not None and ld > 0 and (d.get("x") is None or abs(float(d["x"])) <= 0.45):
-                    if living is None or float(ld) < living[1]:
-                        living = (d.get("uz") or d.get("name") or "odam", float(ld))
-
-        if front < stop_d or cliff < (stop_d + 0.15):
-            scale = 0.0
-            reason = f"TO'SIQ/CHUQURLIK ({min(front, cliff):.2f} m) — to'xtatildi"
-        elif living is not None and living[1] < 1.2:
-            scale = 0.0
-            reason = f"Oldinda {living[0]} ({living[1]:.2f} m) — kutyapti"
-        elif front < slow_d:
-            scale = 0.5
-            reason = f"Oldinda to'siq ({front:.2f} m) — 50% sekinlashdi"
-        elif living is not None and living[1] < 2.2:
-            scale = 0.5
-            reason = f"Oldinda {living[0]} ({living[1]:.2f} m) — 50% sekinlashdi"
+            reason = "Himoya o'chirilgan"
+        elif not esp_snap["connected"]:
+            reason = "Kinect yoki ESP32 kutilmoqda"
+        elif esp_snap["mode"] not in ("LINE", "JUNCTION"):
+            reason = f"Kutishda ({esp_snap['mode']})"
         else:
-            scale = 1.0
-            reason = f"Yo'l ochiq ({front:.2f} m)"
-
+            shown = self.guard.scale
+            reason = self.guard.reason if st else "Kinect javob bermayapti - oxirgi holat saqlanyapti"
         with self.lock:
-            self.guard_scale = scale
+            self.guard_scale = shown
             self.guard_reason = reason
-
-        now = time.time()
-        should_send = (self._last_sent_scale != scale) or (scale < 1.0 and (now - self._last_sent_t) > 1.0)
-        if should_send:
-            ok, _ = self.esp.send(f"SLOW,{scale:.2f}")
-            if ok:
-                self._last_sent_scale = scale
-                self._last_sent_t = now
 
     def _run(self):
         while self.running:
@@ -420,7 +573,7 @@ class KinectPoller:
                     self.mission.on_markers(st.get("markers", []))
                 except Exception:
                     pass
-            time.sleep(0.25)
+            time.sleep(0.12)
 
     def snapshot(self):
         with self.lock:
@@ -572,10 +725,17 @@ def make_handler(poller, esp):
                 cmd = str(data.get("cmd", "")).strip()
                 block = poller.manual_block(cmd)
                 if block:
+                    esp.pause_drive()
                     esp.send("M,0,0")
                     self._send_json(200, {"ok": False, "message": block, "cmd": cmd, "blocked": True})
                     return
-                ok, msg = esp.send(cmd)
+                drive_id = str(data.get("drive") or "")
+                if drive_id and cmd.startswith("M,"):
+                    ok, msg = esp.set_drive(drive_id, cmd)
+                else:
+                    if cmd in ("S", "STOP", "GO", "LINE"):
+                        esp.end_drive(drive_id)
+                    ok, msg = poller.command(cmd)
                 self._send_json(200, {"ok": ok, "message": msg, "cmd": cmd})
                 return
 
@@ -646,6 +806,7 @@ def main():
     args = parse_args()
     esp = EspBridge(args.serial_port, args.baud)
     poller = KinectPoller(args.pi_host, args.pi_port, esp)
+    esp.drive_filter = poller.manual_block
     try:
         poller.mission = Mission(esp, RouteMap.load(args.routes), say_url=poller.base_url)
         esp.listeners.append(poller.mission.on_esp_line)

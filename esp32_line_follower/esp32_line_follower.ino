@@ -558,6 +558,12 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
     return;
   }
 
+  // SLOW faqat oldinga tezlikni kamaytiradi va minPwm dan pastga tushirmaydi. Burilish (PID)
+  // kamaytirilmaydi: aks holda ikkala motor ham minPwm ga tenglashib, robot chiziqdan chiqib ketadi.
+  float cruise = baseSpeed * speedScale;
+  float cruiseMin = (baseSpeed < (float)minPwm) ? baseSpeed : (float)minPwm;
+  if (cruise < cruiseMin) cruise = cruiseMin;
+
   float targetL = 0.0f;
   float targetR = 0.0f;
 
@@ -580,9 +586,8 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
   if (cnt > 0) {
     if (cnt >= 7) {
       // Chorraha / qalin ko'ndalang chiziq: to'g'riga o'tish
-      float cruise = baseSpeed * speedScale * 0.75f;
-      targetL = cruise;
-      targetR = cruise;
+      targetL = cruise * 0.75f;
+      targetR = cruise * 0.75f;
     } else {
       float dt = (float)LOOP_MS / 1000.0f;
       float rawD = hadLine ? ((err - prevErr) / dt) : 0.0f;
@@ -599,10 +604,10 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
       hadLine = true;
       lastSeenMs = now;
 
-      float turn = (kp * err + ki * integ + kd * dFilt) * speedScale;
+      float turn = kp * err + ki * integ + kd * dFilt;
       float curveFactor = 1.0f - 0.55f * fabsf(err);
       if (curveFactor < 0.35f) curveFactor = 0.35f;
-      float fwd = baseSpeed * speedScale * curveFactor;
+      float fwd = cruise * curveFactor;
 
       targetL = fwd + turn;
       targetR = fwd - turn;

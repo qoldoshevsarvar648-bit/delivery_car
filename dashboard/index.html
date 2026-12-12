@@ -567,6 +567,7 @@ let currentPol = 1;
 let cfgInitialized = false;
 let driveTimer = null;
 let activeDir = null;
+let driveId = null;
 
 function appendLog(text) {
   const box = document.getElementById("logBox");
@@ -584,9 +585,9 @@ async function postJson(url, body) {
   return r.json();
 }
 
-async function espCmd(cmd) {
+async function espCmd(cmd, drive) {
   try {
-    const res = await postJson("/api/esp/cmd", { cmd });
+    const res = await postJson("/api/esp/cmd", drive ? { cmd, drive } : { cmd });
     if (!res.ok) appendLog("ESP xato: " + res.message);
   } catch (e) {
     appendLog("Aloqa xatosi: " + e.message);
@@ -750,7 +751,7 @@ async function driveStep() {
   const m = motorFor(held);
   if (!m) return;
   try {
-    const res = await postJson("/api/esp/cmd", { cmd: `M,${m[0]},${m[1]}` });
+    const res = await postJson("/api/esp/cmd", { cmd: `M,${m[0]},${m[1]}`, drive: driveId });
     if (!res.ok && res.message !== lastBlockMsg) {
       lastBlockMsg = res.message;
       appendLog("Haydash: " + res.message);
@@ -766,6 +767,7 @@ function refreshDrive() {
   document.querySelectorAll("[data-dir]").forEach(b =>
     b.classList.toggle("active", held.has(b.dataset.dir)));
   if (held.size === 0) { stopDrive(true); return; }
+  if (!driveId) driveId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   activeDir = [...held].join("");
   driveStep();
   if (!driveTimer) driveTimer = setInterval(driveStep, 150);   // ESP watchdog 500 ms
@@ -792,7 +794,9 @@ function stopDrive(sendStop = true) {
   activeDir = null;
   lastBlockMsg = "";
   document.querySelectorAll("[data-dir]").forEach(b => b.classList.remove("active"));
-  if (sendStop && wasActive) espCmd("STOP");
+  const id = driveId;
+  driveId = null;
+  if (sendStop && wasActive) espCmd("STOP", id);
 }
 
 document.querySelectorAll("[data-dir]").forEach(btn => {
