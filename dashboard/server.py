@@ -550,9 +550,9 @@ def parse_args():
     p = argparse.ArgumentParser(description="Kinect + ESP32 Line Robot Unified Dashboard")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8090)
-    p.add_argument("--pi-host", default="10.70.248.167" if is_win else "127.0.0.1")
+    p.add_argument("--pi-host", default=os.environ.get("PI_HOST", "127.0.0.1"))
     p.add_argument("--pi-port", type=int, default=8080)
-    p.add_argument("--serial-port", default="" if is_win else "/dev/ttyUSB0")
+    p.add_argument("--serial-port", default=os.environ.get("ESP_SERIAL_PORT", "" if is_win else "/dev/ttyUSB0"))
     p.add_argument("--baud", type=int, default=115200)
     return p.parse_args()
 

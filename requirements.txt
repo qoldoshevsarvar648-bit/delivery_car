@@ -1,0 +1,8 @@
+# PC (Windows / Linux) uchun kutubxonalar:
+numpy>=1.24.0
+opencv-python>=4.8.0
+pyserial>=3.5
+Pillow>=10.0.0
+
+# Raspberry Pi 3 da tizim paketlari apt orqali o'rnatiladi (setup_pi.sh ichida):
+#   sudo apt install -y python3-numpy python3-opencv python3-serial python3-pil espeak-ng
