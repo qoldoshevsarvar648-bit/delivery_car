@@ -19,6 +19,10 @@ class Controller(object):
         self.reason = "To'xtatilgan"
         self.manual = (0.0, 0.0)        # (oldinga, burilish) -1..1
         self.manual_time = 0.0
+        self.fwd_blocked = False        # qo'lda rejim: oldinga yurish bloklangan
+        self._near_n = 0
+        self._near_frame = None
+        self._clear_since = None
         # Manyovr holati (burchakda tebranib qolmaslik uchun)
         self.turn_commit = 0            # 0 = yo'q, +1 o'ngga, -1 chapga
         self.commit_since = 0.0
@@ -53,6 +57,26 @@ class Controller(object):
             self.out_r += max(-step, min(step, r - self.out_r))
         return int(round(self.out_l)), int(round(self.out_r))
 
+    def _forward_blocked(self, per, stop_d, now):
+        """Qo'lda rejim bloki tebranmasligi uchun: 2 ta kadr tasdiqlasa yopiladi,
+        yo'l 0.2 m ortiq ochilib 0.5 s shunday tursa ochiladi."""
+        def near(m):
+            return per.front_dist < stop_d + m or per.cliff_dist < stop_d + 0.2 + m
+        if per.frames != self._near_frame:
+            self._near_frame = per.frames
+            self._near_n = self._near_n + 1 if near(0.0) else 0
+        if self._near_n >= 2:
+            self.fwd_blocked, self._clear_since = True, None
+        elif self.fwd_blocked:
+            # Kinect ~0.8 m dan yaqinni ko'rmaydi: ko'r zona katta bo'lsa yo'l ochiq emas
+            if near(0.2) or per.blind_ratio > 0.7:
+                self._clear_since = None
+            elif self._clear_since is None:
+                self._clear_since = now
+            elif now - self._clear_since >= 0.5:
+                self.fwd_blocked = False
+        return self.fwd_blocked
+
     def _compute(self, per, depth_age, sensor_ok, now):
         c = self.cfg
         mx = float(c["max_speed"])
@@ -81,10 +105,10 @@ class Controller(object):
 
         if self.mode == MANUAL:
             fwd, turn = self.manual
-            if now - self.manual_time > 0.4:      # veb-sahifadan buyruq kelmay qolsa
+            if now - self.manual_time > 0.7:      # veb-sahifadan buyruq kelmay qolsa
                 fwd, turn = 0.0, 0.0
             self.reason = "Qo'lda boshqaruv"
-            if fwd > 0 and (per.front_dist < stop_d or per.cliff_dist < stop_d + 0.2):
+            if self._forward_blocked(per, stop_d, now) and fwd > 0:
                 fwd = 0.0
                 self.reason = "Oldinda to'siq - oldinga yurish bloklandi"
             l = mx * (fwd * 0.8 + turn * 0.5)

@@ -546,6 +546,7 @@ let currentPol = 1;
 let cfgInitialized = false;
 let driveTimer = null;
 let activeDir = null;
+let driveId = null;
 
 function appendLog(text) {
   const box = document.getElementById("logBox");
@@ -563,9 +564,9 @@ async function postJson(url, body) {
   return r.json();
 }
 
-async function espCmd(cmd) {
+async function espCmd(cmd, drive) {
   try {
-    const res = await postJson("/api/esp/cmd", { cmd });
+    const res = await postJson("/api/esp/cmd", drive ? { cmd, drive } : { cmd });
     if (!res.ok) appendLog("ESP xato: " + res.message);
   } catch (e) {
     appendLog("Aloqa xatosi: " + e.message);
@@ -710,16 +711,17 @@ async function saveConfig() {
 function driveStep(dir) {
   const s = Number(document.getElementById("spdSlider").value || 140);
   const t = Math.max(115, Math.round(s * 0.85));
-  if (dir === "F") espCmd(`M,${s},${s}`);
-  else if (dir === "B") espCmd(`M,${-s},${-s}`);
-  else if (dir === "L") espCmd(`M,${-t},${t}`);
-  else if (dir === "R") espCmd(`M,${t},${-t}`);
+  if (dir === "F") espCmd(`M,${s},${s}`, driveId);
+  else if (dir === "B") espCmd(`M,${-s},${-s}`, driveId);
+  else if (dir === "L") espCmd(`M,${-t},${t}`, driveId);
+  else if (dir === "R") espCmd(`M,${t},${-t}`, driveId);
 }
 
 function startDrive(dir) {
   if (activeDir === dir) return;
   stopDrive(false);
   activeDir = dir;
+  driveId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   driveStep(dir);
   driveTimer = setInterval(() => driveStep(dir), 150);
 }
@@ -730,7 +732,9 @@ function stopDrive(sendStop = true) {
     driveTimer = null;
   }
   activeDir = null;
-  if (sendStop) espCmd("STOP");
+  const id = driveId;
+  driveId = null;
+  if (sendStop) espCmd("STOP", id);
 }
 
 document.querySelectorAll("[data-dir]").forEach(btn => {

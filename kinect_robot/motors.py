@@ -106,7 +106,7 @@ class SerialMotors(_Watchdog):
 
     def __init__(self, port, baud=115200):
         import serial
-        self.ser = serial.Serial(port, baud, timeout=0.1, write_timeout=0.2)
+        self.ser = serial.Serial(port, baud, timeout=0.1, write_timeout=0.2, exclusive=True)
         time.sleep(2.0)   # Arduino ulanganda qayta yuklanadi
         self.name = "serial %s" % port
         self.left = self.right = 0
@@ -134,5 +134,10 @@ def create(cfg, kind=None, port=None):
     if kind == "gpio":
         return GpioMotors(cfg["gpio_pins"], cfg.get("invert_left", False), cfg.get("invert_right", False))
     if kind == "serial":
-        return SerialMotors(port or cfg.get("serial_port", "/dev/ttyUSB0"))
+        try:
+            return SerialMotors(port or cfg.get("serial_port", "/dev/ttyUSB0"))
+        except Exception as e:             # port dashboard'da band bo'lsa ham Kinect/LiDAR ishlayversin
+            m = NullMotors()
+            m.name = "serial ochilmadi (%s) - motorsiz" % e
+            return m
     return NullMotors()

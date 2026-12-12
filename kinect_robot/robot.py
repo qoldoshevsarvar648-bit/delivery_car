@@ -152,6 +152,7 @@ class App(object):
         p, c = self.per, self.ctl
         sensor = "Kinect: ishlayapti" if self.src.ok else "Kinect: ULANMAGAN" + (" (" + self.src.error + ")" if self.src.error else "")
         return {
+            "seq": self.last_seq,
             "sensor": sensor, "mode": c.mode, "estop": c.estop, "reason": c.reason,
             "front": p.front_dist, "cliff": p.cliff_dist, "blind": p.blind_ratio,
             "pitch": p.pitch, "roll": p.roll, "tilt": c.tilt_setpoint, "tilt_info": c.auto_tilt_info,
