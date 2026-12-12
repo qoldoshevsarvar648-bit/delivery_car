@@ -1,0 +1,16 @@
+[Unit]
+Description=Kinect Robot (Xbox 360 Kinect avtonom avtomobil)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__/kinect_robot
+ExecStart=/usr/bin/python3 __DIR__/kinect_robot/robot.py
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

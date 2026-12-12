@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kinect + ESP32 Robot Boshqaruv Paneli</title>
+<style>
+  :root {
+    --bg: #0b1017;
+    --panel: #131b26;
+    --card: #192433;
+    --border: #253449;
+    --text: #e7eef7;
+    --muted: #8ea2bd;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top left, #122033 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    background: rgba(15, 22, 32, 0.92);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
+  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--card);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.bad { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+  .estop {
+    background: linear-gradient(135deg, #dc2626, #991b1b);
+    color: #fff;
+    border: 1px solid #f87171;
+    border-radius: 10px;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    cursor: pointer;
+    box-shadow: 0 4px 16px rgba(239, 68, 68, 0.35);
+  }
+  .estop:active { transform: scale(0.97); }
+
+  main {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 14px;
+    padding: 14px 18px 24px;
+    max-width: 1480px;
+    margin: 0 auto;
+  }
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; padding: 10px; }
+  }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .section-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--muted);
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .btn {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.12s ease;
+    user-select: none;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn:active { transform: scale(0.97); }
+  .btn.active { background: #0c4a6e; border-color: var(--accent); color: #e0f2fe; }
+  .btn.green { background: #14532d; border-color: var(--green); color: #dcfce7; }
+  .btn.amber { background: #78350f; border-color: var(--amber); color: #fef3c7; }
+  .btn.red { background: #7f1d1d; border-color: var(--red); color: #fee2e2; }
+
+  .video-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .video-grid.split { grid-template-columns: 1fr 1fr; }
+  @media (max-width: 680px) { .video-grid.split { grid-template-columns: 1fr; } }
+
+  .cam-box {
+    position: relative;
+    background: #070b10;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    aspect-ratio: 4 / 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .cam-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: none;
+  }
+  .cam-box.live img { display: block; }
+  .cam-offline {
+    text-align: center;
+    padding: 18px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .cam-box.live .cam-offline { display: none; }
+  .cam-badge {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    background: rgba(7, 11, 16, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .hud-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+  }
+  @media (max-width: 640px) { .hud-row { grid-template-columns: repeat(2, 1fr); } }
+  .metric {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); }
+  .metric .v { font-size: 16px; font-weight: 700; margin-top: 2px; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .row.between { justify-content: space-between; }
+
+  input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+  input[type="text"], input[type="number"] {
+    background: #0d141e;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    width: 100%;
+  }
+  label.fld { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); flex: 1; min-width: 110px; }
+
+  .sensor-strip {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 6px;
+  }
+  .led-cell {
+    background: #0d141e;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 4px;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .led-cell .bulb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    margin: 0 auto 5px;
+    background: #1f2937;
+    border: 1px solid #374151;
+  }
+  .led-cell.on { border-color: var(--accent); color: #e0f2fe; background: #0f2537; }
+  .led-cell.on .bulb { background: #38bdf8; box-shadow: 0 0 10px #38bdf8; border-color: #bae6fd; }
+
+  .err-bar {
+    position: relative;
+    height: 12px;
+    background: #0d141e;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .err-center { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: #475569; }
+  .err-dot {
+    position: absolute;
+    top: 1px;
+    width: 10px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    transform: translateX(-50%);
+    left: 50%;
+    transition: left 0.08s linear;
+  }
+
+  .dpad {
+    display: grid;
+    grid-template-columns: repeat(3, 76px);
+    grid-template-rows: repeat(3, 52px);
+    gap: 7px;
+    justify-content: center;
+  }
+  .dpad .btn { font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+
+  .log {
+    background: #080c12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: Consolas, monospace;
+    font-size: 11.5px;
+    color: #9fb3c8;
+    height: 115px;
+    overflow-y: auto;
+    line-height: 1.45;
+  }
+  details summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--accent); }
+  .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
+  .obj-list, .sen-list { display: flex; flex-direction: column; gap: 6px; }
+  .obj-row, .sen-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #0d141e;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+  }
+  .badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #1e293b;
+    color: #cbd5e1;
+  }
+  .badge.tirik { background: #7f1d1d; color: #fecaca; }
+  .badge.transport { background: #78350f; color: #fde68a; }
+  .badge.mebel { background: #0c4a6e; color: #bae6fd; }
+  .badge.predmet { background: #3b0764; color: #e9d5ff; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Kinect + ESP32 Robot</span>
+    <small>LiDAR + RGB + 8-kanalli Line Follower</small>
+  </div>
+  <div class="pills">
+    <span class="pill"><span id="dotKinect" class="dot"></span><span id="lblKinect">Kinect: ...</span></span>
+    <span class="pill"><span id="dotYolo" class="dot"></span><span id="lblYolo">YOLO: ...</span></span>
+    <span class="pill"><span id="dotEsp" class="dot"></span><span id="lblEsp">ESP32: ...</span></span>
+    <span class="pill"><span id="dotMode" class="dot"></span><span id="lblMode">Rejim: STOP</span></span>
+    <span class="pill"><span id="dotGuard" class="dot"></span><span id="lblGuard">Himoya: ...</span></span>
+  </div>
+  <button class="estop" onclick="emergencyStop()">FAVQULODDA TO'XTASH (SPACE)</button>
+</header>
+
+<main>
+  <!-- CHAP PANEL: KINECT -->
+  <section class="panel">
+    <div class="section-title">
+      <span>Kinect Ko'rish (RGB + Chuqurlik LiDAR)</span>
+      <div class="tabs">
+        <button class="btn active" data-view="camera" onclick="setView('camera', this)">RGB Kamera</button>
+        <button class="btn" data-view="depth" onclick="setView('depth', this)">Chuqurlik (LiDAR)</button>
+        <button class="btn" data-view="map" onclick="setView('map', this)">2D Xarita</button>
+        <button class="btn" data-view="split" onclick="setView('split', this)">Yonma-yon</button>
+        <button class="btn" onclick="refreshStreams(true)">Qayta ulash</button>
+      </div>
+    </div>
+
+    <div id="videoGrid" class="video-grid">
+      <div id="camBox1" class="cam-box">
+        <span id="camBadge1" class="cam-badge">RGB Kamera</span>
+        <img id="img1" alt="Kinect stream 1">
+        <div class="cam-offline">
+          <strong>Kinect oqimi kutilmoqda</strong><br>
+          <span id="kinectOffMsg">Raspberry Pi bilan ulanish tekshirilmoqda...</span>
+        </div>
+      </div>
+      <div id="camBox2" class="cam-box" style="display:none">
+        <span class="cam-badge">Chuqurlik (LiDAR)</span>
+        <img id="img2" alt="Kinect stream 2">
+        <div class="cam-offline">Chuqurlik oqimi kutilmoqda...</div>
+      </div>
+    </div>
+
+    <div class="hud-row">
+      <div class="metric"><div class="k">Oldinda to'siq</div><div id="mFront" class="v">--</div></div>
+      <div class="metric"><div class="k">Chuqurlik / Zina</div><div id="mCliff" class="v">--</div></div>
+      <div class="metric"><div class="k">Pitch / Roll</div><div id="mImu" class="v">--</div></div>
+      <div class="metric"><div class="k">Kamera burchagi</div><div id="mTilt" class="v">--</div></div>
+      <div class="metric"><div class="k">Kinect FPS</div><div id="mFps" class="v">--</div></div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">Kinect Kamera Boshqaruvi</strong>
+        <div class="row">
+          <button class="btn" onclick="kinectCmd({video:'rgb'})">RGB</button>
+          <button class="btn" onclick="kinectCmd({video:'ir'})">IR</button>
+          <button class="btn" onclick="kinectCmd({video:'off'})">Video o'chiq</button>
+          <button id="btnYolo" class="btn" onclick="kinectCmd({yolo:'toggle'})">YOLO: ?</button>
+          <button id="btnAutoTilt" class="btn" onclick="kinectCmd({auto_tilt:'toggle'})">Avto-tilt: ?</button>
+        </div>
+      </div>
+      <div class="row">
+        <span style="font-size:12px;color:var(--muted);min-width:92px">Tilt (<span id="tiltVal">0</span>°):</span>
+        <input id="tiltSlider" type="range" min="-27" max="27" value="0" style="flex:1"
+               oninput="document.getElementById('tiltVal').textContent=this.value"
+               onchange="kinectCmd({tilt:this.value})">
+        <button class="btn" onclick="setTiltPreset(-27)">-27°</button>
+        <button class="btn" onclick="setTiltPreset(-15)">-15°</button>
+        <button class="btn" onclick="setTiltPreset(0)">0°</button>
+        <button class="btn" onclick="setTiltPreset(15)">+15°</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">Topilgan predmetlar (YOLOv8)</strong>
+        <span id="yoloInfo" style="font-size:11.5px;color:var(--muted)">kutilmoqda...</span>
+      </div>
+      <div id="objList" class="obj-list">
+        <div style="font-size:12px;color:var(--muted)">Hozircha predmet topilmadi</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Kinect Sensorlar Holati</summary>
+        <div id="senList" class="sen-list" style="margin-top:8px"></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- O'NG PANEL: ESP32 BOSHQARUV & D1..D8 -->
+  <section class="panel">
+    <div class="section-title">
+      <span>Robot Harakati va D1..D8 Sensor</span>
+      <span id="espPortBadge" style="font-size:11.5px;color:var(--muted)">--</span>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <button class="btn green" style="flex:1;padding:10px" onclick="espCmd('GO')">CHIZIQ BO'YLAB (GO)</button>
+        <button class="btn red" style="flex:1;padding:10px" onclick="espCmd('STOP')">TO'XTATISH (STOP)</button>
+      </div>
+      <div class="row">
+        <button class="btn amber" style="flex:1" onclick="espCmd('SLOW,0.5')">SEKIN 50%</button>
+        <button class="btn" style="flex:1" onclick="espCmd('SLOW,1.0')">TO'LIQ 100%</button>
+        <button class="btn" onclick="espCmd('PING')">PING</button>
+      </div>
+      <div class="row between" style="border-top:1px solid var(--border);padding-top:8px">
+        <label class="switch">
+          <input id="chkGuard" type="checkbox" checked onchange="saveGuard()">
+          <span>Kinect LiDAR Avto-Himoya</span>
+        </label>
+        <span id="guardText" style="font-size:12px;color:var(--muted)">Tayyor</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">8-Kanalli Chiziq Sensori (D1..D8)</strong>
+        <div class="row">
+          <button id="btnPol" class="btn" onclick="togglePol()">POL: 1</button>
+          <button class="btn" onclick="espCmd('READ')">READ</button>
+        </div>
+      </div>
+      <div id="sensorStrip" class="sensor-strip"></div>
+      <div class="err-bar">
+        <div class="err-center"></div>
+        <div id="errDot" class="err-dot"></div>
+      </div>
+      <div class="row between" style="font-size:12.5px">
+        <span>Og'ish (ERR): <strong id="vErr">+0.00</strong></span>
+        <span>Faol: <strong id="vCnt">0</strong>/8</span>
+        <span>Motor: <strong id="vMotors">L=0 R=0</strong></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">Qo'lda Haydash (W / A / S / D)</strong>
+        <span style="font-size:12px;color:var(--muted)">Tezlik: <strong id="spdVal">140</strong></span>
+      </div>
+      <input id="spdSlider" type="range" min="115" max="220" value="140"
+             oninput="document.getElementById('spdVal').textContent=this.value">
+      <div class="dpad">
+        <div></div>
+        <button class="btn" data-dir="F">W &#9650;</button>
+        <div></div>
+        <button class="btn" data-dir="L">A &#9664;</button>
+        <button class="btn red" onclick="stopDrive()">STOP</button>
+        <button class="btn" data-dir="R">D &#9654;</button>
+        <div></div>
+        <button class="btn" data-dir="B">S &#9660;</button>
+        <div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">O'zbekcha Gapirish (Pi Audio)</strong>
+        <button id="btnSpeech" class="btn" onclick="kinectCmd({speech:'toggle'})">Ovoz: ?</button>
+      </div>
+      <div class="row">
+        <input id="sayInput" type="text" placeholder="Robot aytishi uchun matn..." style="flex:1"
+               onkeydown="if(event.key==='Enter')sendSay()">
+        <button class="btn active" onclick="sendSay()">Gapir</button>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="kinectCmd({say:'Salom!'})">Salom!</button>
+        <button class="btn" onclick="kinectCmd({say:'Yo\'l bering, iltimos'})">Yo'l bering</button>
+        <button class="btn" onclick="kinectCmd({say:'To\'xtadim'})">To'xtadim</button>
+        <button class="btn" onclick="kinectCmd({say:'Yo\'lga chiqdim'})">Yo'lga chiqdim</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Ulanish, LiDAR Himoya va PID Sozlamalari</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+          <div class="row">
+            <label class="fld">Raspberry Pi IP
+              <input id="cfgPiHost" type="text" placeholder="10.70.248.167">
+            </label>
+            <label class="fld" style="max-width:95px">Pi Port
+              <input id="cfgPiPort" type="number" value="8080">
+            </label>
+            <label class="fld">ESP32 Serial Port
+              <input id="cfgSerial" type="text" placeholder="COM9 yoki /dev/ttyUSB0">
+            </label>
+          </div>
+          <div class="row">
+            <label class="fld">To'xtash masofa (m)
+              <input id="cfgStopDist" type="number" step="0.05" value="0.85">
+            </label>
+            <label class="fld">Sekinlashish (m)
+              <input id="cfgSlowDist" type="number" step="0.05" value="1.50">
+            </label>
+            <button class="btn active" style="align-self:flex-end" onclick="saveConfig()">Saqlash</button>
+          </div>
+          <div class="row">
+            <label class="fld">Kp <input id="pidKp" type="number" step="1" value="95"></label>
+            <label class="fld">Ki <input id="pidKi" type="number" step="0.05" value="0"></label>
+            <label class="fld">Kd <input id="pidKd" type="number" step="1" value="18"></label>
+            <button class="btn" style="align-self:flex-end" onclick="sendPid()">PID Yuborish</button>
+          </div>
+          <div class="row">
+            <label class="fld">Base <input id="spdBase" type="number" value="135"></label>
+            <label class="fld">Min PWM <input id="spdMin" type="number" value="115"></label>
+            <label class="fld">Max <input id="spdMax" type="number" value="200"></label>
+            <button class="btn" style="align-self:flex-end" onclick="sendSpd()">SPD Yuborish</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div id="logBox" class="log">Panel tayyor...</div>
+  </section>
+</main>
+
+<script>
+const strip = document.getElementById("sensorStrip");
+for (let i = 1; i <= 8; i++) {
+  const d = document.createElement("div");
+  d.className = "led-cell";
+  d.id = "d" + i;
+  d.innerHTML = '<div class="bulb"></div>D' + i;
+  strip.appendChild(d);
+}
+
+let currentView = "camera";
+let lastKinectOk = null;
+let lastKinectVideo = null;
+let reconnectTimer = null;
+let currentPol = 1;
+let cfgInitialized = false;
+let driveTimer = null;
+let activeDir = null;
+
+function appendLog(text) {
+  const box = document.getElementById("logBox");
+  const t = new Date().toTimeString().slice(0, 8);
+  box.textContent += "\n" + t + " " + text;
+  box.scrollTop = box.scrollHeight;
+}
+
+async function postJson(url, body) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return r.json();
+}
+
+async function espCmd(cmd) {
+  try {
+    const res = await postJson("/api/esp/cmd", { cmd });
+    if (!res.ok) appendLog("ESP xato: " + res.message);
+  } catch (e) {
+    appendLog("Aloqa xatosi: " + e.message);
+  }
+}
+
+async function kinectCmd(obj) {
+  try {
+    const res = await postJson("/api/kinect/cmd", obj);
+    if (!res.ok) appendLog("Kinect xato: " + (res.error || "ulanmagan"));
+  } catch (e) {
+    appendLog("Kinect aloqa xatosi: " + e.message);
+  }
+}
+
+function setTiltPreset(deg) {
+  document.getElementById("tiltSlider").value = deg;
+  document.getElementById("tiltVal").textContent = deg;
+  kinectCmd({ tilt: deg });
+}
+
+function setView(view, btn) {
+  currentView = view;
+  document.querySelectorAll("[data-view]").forEach(b => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  if ((view === "camera" || view === "split") && lastKinectVideo === "off") {
+    kinectCmd({ video: "rgb" });
+  }
+  refreshStreams(true);
+}
+
+function refreshStreams(force) {
+  const grid = document.getElementById("videoGrid");
+  const box1 = document.getElementById("camBox1");
+  const box2 = document.getElementById("camBox2");
+  const img1 = document.getElementById("img1");
+  const img2 = document.getElementById("img2");
+  const badge1 = document.getElementById("camBadge1");
+
+  const split = currentView === "split";
+  grid.classList.toggle("split", split);
+  box2.style.display = split ? "flex" : "none";
+
+  if (!lastKinectOk) {
+    box1.classList.remove("live");
+    box2.classList.remove("live");
+    img1.removeAttribute("src");
+    img2.removeAttribute("src");
+    return;
+  }
+
+  const v1 = split ? "camera" : currentView;
+  badge1.textContent = v1 === "camera" ? "RGB Kamera" : (v1 === "depth" ? "Chuqurlik (LiDAR)" : "2D Xarita");
+  if (force || !img1.getAttribute("src")) {
+    img1.src = "/api/kinect/stream?v=" + v1 + "&t=" + Date.now();
+    box1.classList.add("live");
+  }
+  if (split) {
+    if (force || !img2.getAttribute("src")) {
+      img2.src = "/api/kinect/stream?v=depth&t=" + Date.now();
+      box2.classList.add("live");
+    }
+  } else {
+    box2.classList.remove("live");
+    img2.removeAttribute("src");
+  }
+}
+
+function scheduleReconnect() {
+  if (!lastKinectOk || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (lastKinectOk) refreshStreams(true);
+  }, 1500);
+}
+
+const img1El = document.getElementById("img1");
+const img2El = document.getElementById("img2");
+img1El.onload = () => document.getElementById("camBox1").classList.add("live");
+img2El.onload = () => document.getElementById("camBox2").classList.add("live");
+img1El.onerror = () => {
+  document.getElementById("camBox1").classList.remove("live");
+  scheduleReconnect();
+};
+img2El.onerror = () => {
+  document.getElementById("camBox2").classList.remove("live");
+  if (currentView === "split") scheduleReconnect();
+};
+
+function emergencyStop() {
+  stopDrive(false);
+  espCmd("STOP");
+  kinectCmd({ estop: 1 });
+  appendLog("FAVQULODDA TO'XTASH!");
+}
+
+function togglePol() {
+  const next = currentPol ? 0 : 1;
+  espCmd("POL," + next);
+}
+
+function sendSay() {
+  const inp = document.getElementById("sayInput");
+  const txt = inp.value.trim();
+  if (!txt) return;
+  kinectCmd({ say: txt });
+  inp.value = "";
+}
+
+function sendPid() {
+  const kp = document.getElementById("pidKp").value;
+  const ki = document.getElementById("pidKi").value;
+  const kd = document.getElementById("pidKd").value;
+  espCmd(`PID,${kp},${ki},${kd}`);
+}
+
+function sendSpd() {
+  const b = document.getElementById("spdBase").value;
+  const mn = document.getElementById("spdMin").value;
+  const mx = document.getElementById("spdMax").value;
+  espCmd(`SPD,${b},${mn},${mx}`);
+}
+
+async function saveGuard() {
+  const checked = document.getElementById("chkGuard").checked;
+  await postJson("/api/config", { guard_enabled: checked });
+}
+
+async function saveConfig() {
+  const payload = {
+    pi_host: document.getElementById("cfgPiHost").value.trim(),
+    pi_port: Number(document.getElementById("cfgPiPort").value || 8080),
+    serial_port: document.getElementById("cfgSerial").value.trim(),
+    guard_enabled: document.getElementById("chkGuard").checked,
+    stop_dist: Number(document.getElementById("cfgStopDist").value || 0.85),
+    slow_dist: Number(document.getElementById("cfgSlowDist").value || 1.50),
+  };
+  await postJson("/api/config", payload);
+  appendLog("Sozlamalar saqlandi");
+}
+
+function driveStep(dir) {
+  const s = Number(document.getElementById("spdSlider").value || 140);
+  const t = Math.max(115, Math.round(s * 0.85));
+  if (dir === "F") espCmd(`M,${s},${s}`);
+  else if (dir === "B") espCmd(`M,${-s},${-s}`);
+  else if (dir === "L") espCmd(`M,${-t},${t}`);
+  else if (dir === "R") espCmd(`M,${t},${-t}`);
+}
+
+function startDrive(dir) {
+  if (activeDir === dir) return;
+  stopDrive(false);
+  activeDir = dir;
+  driveStep(dir);
+  driveTimer = setInterval(() => driveStep(dir), 150);
+}
+
+function stopDrive(sendStop = true) {
+  if (driveTimer) {
+    clearInterval(driveTimer);
+    driveTimer = null;
+  }
+  activeDir = null;
+  if (sendStop) espCmd("STOP");
+}
+
+document.querySelectorAll("[data-dir]").forEach(btn => {
+  const d = btn.dataset.dir;
+  btn.addEventListener("pointerdown", e => { e.preventDefault(); startDrive(d); });
+  btn.addEventListener("pointerup", () => stopDrive(true));
+  btn.addEventListener("pointerleave", () => { if (activeDir === d) stopDrive(true); });
+  btn.addEventListener("pointercancel", () => { if (activeDir === d) stopDrive(true); });
+});
+
+const keyMap = { w: "F", ArrowUp: "F", s: "B", ArrowDown: "B", a: "L", ArrowLeft: "L", d: "R", ArrowRight: "R" };
+window.addEventListener("keydown", e => {
+  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (e.code === "Space") { e.preventDefault(); emergencyStop(); return; }
+  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
+  if (dir && !e.repeat) { e.preventDefault(); startDrive(dir); }
+});
+window.addEventListener("keyup", e => {
+  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
+  if (dir && activeDir === dir) stopDrive(true);
+});
+
+async function pollState() {
+  try {
+    const r = await fetch("/api/state");
+    const st = await r.json();
+    const k = st.kinect;
+    const e = st.esp;
+    const g = st.guard;
+    const c = st.config;
+
+    if (!cfgInitialized) {
+      cfgInitialized = true;
+      document.getElementById("cfgPiHost").value = c.pi_host || "";
+      document.getElementById("cfgPiPort").value = c.pi_port || 8080;
+      document.getElementById("cfgSerial").value = c.serial_port || "";
+      document.getElementById("cfgStopDist").value = c.stop_dist;
+      document.getElementById("cfgSlowDist").value = c.slow_dist;
+      document.getElementById("chkGuard").checked = !!c.guard_enabled;
+    }
+
+    const kChanged = (lastKinectOk !== k.ok) || (lastKinectVideo !== k.video && k.video === "rgb");
+    lastKinectOk = k.ok;
+    lastKinectVideo = k.video;
+    if (kChanged) refreshStreams(true);
+
+    document.getElementById("dotKinect").className = "dot " + (k.ok ? "ok" : "bad");
+    document.getElementById("lblKinect").textContent = k.ok ? "Kinect: Ulangan" : "Kinect: Ulanmagan";
+    document.getElementById("kinectOffMsg").textContent = `${k.pi_host}:${k.pi_port} — ${k.error || "ulanmagan"}`;
+
+    document.getElementById("mFront").textContent = k.front != null ? k.front.toFixed(2) + " m" : "--";
+    document.getElementById("mCliff").textContent = k.cliff != null ? k.cliff.toFixed(2) + " m" : "--";
+    document.getElementById("mImu").textContent = k.pitch != null ? `${Math.round(k.pitch)}° / ${Math.round(k.roll || 0)}°` : "--";
+    document.getElementById("mTilt").textContent = k.tilt != null ? k.tilt + "°" : "--";
+    document.getElementById("mFps").textContent = k.fps != null ? k.fps.toFixed(1) : "--";
+    if (k.auto_tilt != null) {
+      const btn = document.getElementById("btnAutoTilt");
+      btn.textContent = "Avto-tilt: " + (k.auto_tilt ? "Yoqiq" : "O'chiq");
+      btn.classList.toggle("active", !!k.auto_tilt);
+    }
+
+    const y = k.yolo || {};
+    const yOn = !!y.enabled;
+    const yState = y.state || (yOn ? "ishlayapti" : "o'chiq");
+    document.getElementById("dotYolo").className = "dot " + (yOn ? (yState.includes("javob") ? "warn" : "ok") : "");
+    document.getElementById("lblYolo").textContent = "YOLO: " + (yOn ? `${(y.fps || 0).toFixed(1)} FPS` : "O'chiq");
+    const btnY = document.getElementById("btnYolo");
+    btnY.textContent = "YOLO: " + (yOn ? "Yoqiq" : "O'chiq");
+    btnY.classList.toggle("active", yOn);
+    document.getElementById("yoloInfo").textContent = yOn ? `${y.where || "Pi"} · ${yState} (${Math.round(y.ms || 0)} ms)` : "o'chiq";
+
+    const objs = k.objects || [];
+    const objBox = document.getElementById("objList");
+    if (!objs.length) {
+      objBox.innerHTML = '<div style="font-size:12px;color:var(--muted)">Hozircha predmet topilmadi</div>';
+    } else {
+      objBox.innerHTML = objs.slice(0, 6).map(o => {
+        const d = o.dist != null ? `${Number(o.dist).toFixed(2)} m` : "--";
+        const side = o.x == null ? "" : (o.x < -0.18 ? "chap" : (o.x > 0.18 ? "o'ng" : "oldinda"));
+        const grp = o.group || "predmet";
+        return `<div class="obj-row"><span><strong>${o.uz || o.name}</strong> <span class="badge ${grp}">${grp}</span></span><span>${side ? side + " · " : ""}<strong>${d}</strong> (${Math.round((o.conf || 0) * 100)}%)</span></div>`;
+      }).join("");
+    }
+
+    const sp = k.speech || {};
+    const btnSp = document.getElementById("btnSpeech");
+    btnSp.textContent = "Ovoz: " + (sp.enabled ? "Yoqiq" : "O'chiq");
+    btnSp.classList.toggle("active", !!sp.enabled);
+
+    const sens = k.sensors || [];
+    const senBox = document.getElementById("senList");
+    if (sens.length) {
+      senBox.innerHTML = sens.map(s => `<div class="sen-row"><span><span class="dot ${s.ok ? "ok" : "bad"}" style="display:inline-block;margin-right:6px"></span>${s.name}</span><span style="color:var(--muted);font-size:11.5px">${s.value}</span></div>`).join("");
+    }
+
+    document.getElementById("dotEsp").className = "dot " + (e.connected ? "ok" : "bad");
+    document.getElementById("lblEsp").textContent = e.connected ? "ESP32: Ulangan" : "ESP32: Ulanmagan";
+    document.getElementById("espPortBadge").textContent = e.port ? `${e.port} (${e.connected ? "ok" : e.error || "kutilmoqda"})` : "Serial port ko'rsatilmagan";
+
+    document.getElementById("lblMode").textContent = "Rejim: " + e.mode;
+    document.getElementById("dotMode").className = "dot " + (e.mode === "LINE" ? "ok" : (e.mode === "MANUAL" ? "warn" : ""));
+
+    document.getElementById("dotGuard").className = "dot " + (g.enabled ? (g.scale === 0 ? "bad" : (g.scale < 1 ? "warn" : "ok")) : "");
+    document.getElementById("lblGuard").textContent = "Himoya: " + (g.enabled ? (g.scale === 0 ? "TO'XTATDI" : (g.scale < 1 ? "50%" : "OCHIQ")) : "O'chiq");
+    document.getElementById("guardText").textContent = g.reason;
+
+    const bits = e.bits || "00000000";
+    for (let i = 0; i < 8; i++) {
+      document.getElementById("d" + (i + 1)).classList.toggle("on", bits[i] === "1");
+    }
+    const err = Number(e.err || 0);
+    document.getElementById("errDot").style.left = (50 + Math.max(-1, Math.min(1, err)) * 48) + "%";
+    document.getElementById("vErr").textContent = (err >= 0 ? "+" : "") + err.toFixed(2);
+    document.getElementById("vCnt").textContent = e.cnt;
+    document.getElementById("vMotors").textContent = `L=${e.left} R=${e.right}`;
+    currentPol = e.pol;
+    document.getElementById("btnPol").textContent = "POL: " + currentPol;
+
+    if (e.log && e.log.length) {
+      document.getElementById("logBox").textContent = e.log.join("\n");
+    }
+  } catch (_) {}
+}
+
+setInterval(pollState, 250);
+pollState();
+</script>
+</body>
+</html>

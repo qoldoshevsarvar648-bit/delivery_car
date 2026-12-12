@@ -1,0 +1,16 @@
+[Unit]
+Description=Kinect + ESP32 Unified Robot Dashboard
+After=network-online.target kinect-robot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__/dashboard
+ExecStart=/usr/bin/python3 __DIR__/dashboard/server.py --host 0.0.0.0 --port 8090 --pi-host 127.0.0.1 --pi-port 8080 --serial-port /dev/ttyUSB0
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
