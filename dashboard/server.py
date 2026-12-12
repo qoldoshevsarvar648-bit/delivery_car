@@ -304,6 +304,30 @@ class KinectPoller:
         if self._thread:
             self._thread.join(2.0)
 
+    def manual_block(self, cmd):
+        """Qo'lda haydashda oldinga yurishni to'siq yaqin bo'lsa taqiqlaydi.
+        Orqaga yurish va joyida burilishga ruxsat (to'siqdan chiqib ketish uchun)."""
+        m = re.match(r"^[Mm][, ]\s*(-?\d+)\s*[, ]\s*(-?\d+)\s*$", cmd)
+        if not m:
+            return None
+        l, r = int(m.group(1)), int(m.group(2))
+        if l <= 0 or r <= 0:
+            return None
+        with self.lock:
+            if not self.guard_enabled or not self.ok:
+                return None
+            st = self.status or {}
+            stop_d = self.stop_dist
+        try:
+            front = float(st.get("front", 4.0))
+            cliff = float(st.get("cliff", 4.0))
+        except (TypeError, ValueError):
+            return None
+        if front < stop_d or cliff < (stop_d + 0.15):
+            return (f"Oldinda to'siq/chuqurlik ({min(front, cliff):.2f} m) - oldinga yurish "
+                    f"bloklandi. Orqaga (S) yoki burilish (A/D) mumkin.")
+        return None
+
     def _update_guard(self, st):
         with self.lock:
             enabled = self.guard_enabled
@@ -546,6 +570,11 @@ def make_handler(poller, esp):
 
             if u.path == "/api/esp/cmd":
                 cmd = str(data.get("cmd", "")).strip()
+                block = poller.manual_block(cmd)
+                if block:
+                    esp.send("M,0,0")
+                    self._send_json(200, {"ok": False, "message": block, "cmd": cmd, "blocked": True})
+                    return
                 ok, msg = esp.send(cmd)
                 self._send_json(200, {"ok": ok, "message": msg, "cmd": cmd})
                 return

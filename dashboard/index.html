@@ -476,11 +476,14 @@
         <button class="btn" data-dir="F">W &#9650;</button>
         <div></div>
         <button class="btn" data-dir="L">A &#9664;</button>
-        <button class="btn red" onclick="stopDrive()">STOP</button>
+        <button class="btn red" onclick="stopDrive(false); espCmd('STOP')">STOP</button>
         <button class="btn" data-dir="R">D &#9654;</button>
         <div></div>
         <button class="btn" data-dir="B">S &#9660;</button>
         <div></div>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);text-align:center;margin-top:6px">
+        Klaviatura: W A S D yoki strelkalar (W+A, W+D - yoy bo'ylab) &middot; + / - tezlik &middot; Space - to'xtash
       </div>
     </div>
 
@@ -725,21 +728,58 @@ async function saveConfig() {
   appendLog("Sozlamalar saqlandi");
 }
 
-function driveStep(dir) {
+// ---- Qo'lda haydash: tugmalar + klaviatura ----
+// Bosilgan yo'nalishlar to'plami: W+A = chapga burilib oldinga, S+D = o'ngga burilib orqaga va h.k.
+const held = new Set();
+let lastBlockMsg = "";
+
+function motorFor(dirs) {
   const s = Number(document.getElementById("spdSlider").value || 140);
   const t = Math.max(115, Math.round(s * 0.85));
-  if (dir === "F") espCmd(`M,${s},${s}`);
-  else if (dir === "B") espCmd(`M,${-s},${-s}`);
-  else if (dir === "L") espCmd(`M,${-t},${t}`);
-  else if (dir === "R") espCmd(`M,${t},${-t}`);
+  const fwd = (dirs.has("F") ? 1 : 0) - (dirs.has("B") ? 1 : 0);
+  const turn = (dirs.has("R") ? 1 : 0) - (dirs.has("L") ? 1 : 0);
+  if (fwd === 0 && turn === 0) return null;
+  if (fwd === 0) return [turn * t, -turn * t];              // joyida burilish
+  const v = fwd * s;
+  if (turn === 0) return [v, v];                            // to'g'ri
+  const inner = Math.round(v * 0.35);                       // yoy bo'ylab burilish
+  return turn > 0 ? [v, inner] : [inner, v];
+}
+
+async function driveStep() {
+  const m = motorFor(held);
+  if (!m) return;
+  try {
+    const res = await postJson("/api/esp/cmd", { cmd: `M,${m[0]},${m[1]}` });
+    if (!res.ok && res.message !== lastBlockMsg) {
+      lastBlockMsg = res.message;
+      appendLog("Haydash: " + res.message);
+    } else if (res.ok) {
+      lastBlockMsg = "";
+    }
+  } catch (e) {
+    appendLog("Aloqa xatosi: " + e.message);
+  }
+}
+
+function refreshDrive() {
+  document.querySelectorAll("[data-dir]").forEach(b =>
+    b.classList.toggle("active", held.has(b.dataset.dir)));
+  if (held.size === 0) { stopDrive(true); return; }
+  activeDir = [...held].join("");
+  driveStep();
+  if (!driveTimer) driveTimer = setInterval(driveStep, 150);   // ESP watchdog 500 ms
 }
 
 function startDrive(dir) {
-  if (activeDir === dir) return;
-  stopDrive(false);
-  activeDir = dir;
-  driveStep(dir);
-  driveTimer = setInterval(() => driveStep(dir), 150);
+  if (held.has(dir)) return;
+  held.add(dir);
+  refreshDrive();
+}
+
+function endDrive(dir) {
+  if (!held.delete(dir)) return;
+  refreshDrive();
 }
 
 function stopDrive(sendStop = true) {
@@ -747,29 +787,58 @@ function stopDrive(sendStop = true) {
     clearInterval(driveTimer);
     driveTimer = null;
   }
+  const wasActive = activeDir !== null;
+  held.clear();
   activeDir = null;
-  if (sendStop) espCmd("STOP");
+  lastBlockMsg = "";
+  document.querySelectorAll("[data-dir]").forEach(b => b.classList.remove("active"));
+  if (sendStop && wasActive) espCmd("STOP");
 }
 
 document.querySelectorAll("[data-dir]").forEach(btn => {
   const d = btn.dataset.dir;
-  btn.addEventListener("pointerdown", e => { e.preventDefault(); startDrive(d); });
-  btn.addEventListener("pointerup", () => stopDrive(true));
-  btn.addEventListener("pointerleave", () => { if (activeDir === d) stopDrive(true); });
-  btn.addEventListener("pointercancel", () => { if (activeDir === d) stopDrive(true); });
+  btn.addEventListener("pointerdown", e => { e.preventDefault(); btn.setPointerCapture?.(e.pointerId); startDrive(d); });
+  btn.addEventListener("pointerup", () => endDrive(d));
+  btn.addEventListener("pointercancel", () => endDrive(d));
+  btn.addEventListener("lostpointercapture", () => endDrive(d));
 });
 
-const keyMap = { w: "F", ArrowUp: "F", s: "B", ArrowDown: "B", a: "L", ArrowLeft: "L", d: "R", ArrowRight: "R" };
+// e.code klaviatura tilidan qat'i nazar ishlaydi (lotin, kirill, ...)
+const keyMap = {
+  KeyW: "F", ArrowUp: "F", KeyS: "B", ArrowDown: "B",
+  KeyA: "L", ArrowLeft: "L", KeyD: "R", ArrowRight: "R",
+};
+
+function typingInField() {
+  const el = document.activeElement;
+  if (!el) return false;
+  if (el.isContentEditable || el.tagName === "TEXTAREA") return true;
+  if (el.tagName !== "INPUT") return false;
+  return !["range", "checkbox", "radio", "button", "submit"].includes((el.type || "").toLowerCase());
+}
+
 window.addEventListener("keydown", e => {
-  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (typingInField() || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.code === "Space") { e.preventDefault(); emergencyStop(); return; }
-  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
-  if (dir && !e.repeat) { e.preventDefault(); startDrive(dir); }
+  if (e.key === "+" || e.key === "=" || e.key === "-") {
+    const sl = document.getElementById("spdSlider");
+    sl.value = Number(sl.value) + (e.key === "-" ? -10 : 10);
+    document.getElementById("spdVal").textContent = sl.value;
+    return;
+  }
+  const dir = keyMap[e.code];
+  if (!dir) return;
+  e.preventDefault();               // strelkalar sahifani/slayderni siljitmasin
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  if (!e.repeat) startDrive(dir);
 });
 window.addEventListener("keyup", e => {
-  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
-  if (dir && activeDir === dir) stopDrive(true);
+  const dir = keyMap[e.code];
+  if (dir) endDrive(dir);
 });
+// Oyna fokusni yo'qotsa (Alt+Tab, boshqa vkladka) - keyup kelmaydi, darhol to'xtatamiz
+window.addEventListener("blur", () => stopDrive(true));
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopDrive(true); });
 
 async function pollState() {
   try {
