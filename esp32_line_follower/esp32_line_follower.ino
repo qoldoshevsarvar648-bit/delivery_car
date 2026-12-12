@@ -24,11 +24,34 @@
  *   READ                 -> D1..D8 holatini 1 marta chiqarish
  *   MON,<0|1>            -> Har 200 ms da telemetriya chiqarishni yoqish/o'chirish
  *   PING                 -> Javob: PONG
+ *
+ * Chorraha (bekat) rejimi - Raspberry Pi marshrut bo'yicha boshqaradi:
+ *   JNC,<0|1>            -> 1 = ko'ndalang chiziqda (hamma datchik qora) to'xtab "J,<n>" yuborish
+ *                           0 = eski xatti-harakat: chorrahadan to'g'riga o'tib ketish (standart)
+ *   TURN,<L|R|S|B>       -> Chorrahada kutayotganda: chapga / o'ngga / to'g'riga / orqaga burilish
+ *                           Tugagach: "TURN_DONE,<X>", keyin yana chiziq kuzatish davom etadi
+ *   JCFG,<cross>,<spin>,<minspin> -> O'tish vaqti (ms), burilish PWM, minimal burilish vaqti (ms)
+ *   GYRO                 -> Giroskop burchagi: "YAW:<daraja>" (USE_MPU6050 = 1 bo'lsa)
+ *   GZERO                -> Giroskop burchagini nolga tushirish
+ *
+ * Giroskop (ixtiyoriy, MPU-6050, I2C): GPIO 21/22 IR datchikda band, shuning uchun
+ *   SDA = GPIO 16, SCL = GPIO 17, VCC = 3.3V. Ulangandan keyin USE_MPU6050 ni 1 qiling.
+ *   Giroskopsiz burilish vaqt + markaziy datchiklar (D4/D5) bo'yicha tugaydi.
  */
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+// ======================= GIROSKOP (IXTIYORIY) ====================
+#define USE_MPU6050     0     // 1 = MPU-6050 ulangan
+#define MPU_SDA_PIN     16
+#define MPU_SCL_PIN     17
+#define MPU_ADDR        0x68
+
+#if USE_MPU6050
+#include <Wire.h>
+#endif
 
 // ======================= MOTOR SOZLAMALARI =======================
 #define SERIAL_BAUD     115200
@@ -104,8 +127,37 @@ static void pwmWritePin(uint8_t pin, uint8_t ch, uint8_t duty) {
 enum RobotMode {
   MODE_STOP = 0,
   MODE_LINE = 1,
-  MODE_MANUAL = 2
+  MODE_MANUAL = 2,
+  MODE_JUNCTION = 3
 };
+
+// ----- Chorraha holati -----
+enum JunctionState {
+  J_WAIT = 0,     // to'xtab, Pi'dan TURN buyrug'ini kutyapti
+  J_CROSS = 1,    // g'ildirak o'qini chorraha markaziga olib chiqish uchun oldinga
+  J_SPIN = 2      // joyida burilish
+};
+
+#define JNC_DEBOUNCE      3      // ketma-ket shuncha sikl (15 ms) hamma datchik qora bo'lsa - chorraha
+#define JNC_COOLDOWN_MS   1200   // burilishdan keyin shu vaqt ichida yangi chorraha hisoblanmaydi
+#define JNC_REPEAT_MS     1000   // kutish paytida "J" xabarini qayta yuborish oralig'i
+#define TURN_TIMEOUT_MS   4000   // burilish shu vaqtda tugamasa - xavfsizlik uchun to'xtash
+#define CENTER_MASK       0x18   // D4 va D5 bitlari (D1 = eng katta bit)
+
+static bool junctionMode = false;
+static JunctionState jState = J_WAIT;
+static char turnDir = 'S';
+static int  jSeen = 0;
+static int  junctionCount = 0;
+static unsigned long jT0 = 0;
+static unsigned long jLastReport = 0;
+static unsigned long jCooldownUntil = 0;
+static int  crossMs = 250;
+static int  spinPwm = 140;
+static int  minSpinMs = 350;
+static float yaw = 0.0f;          // daraja, chapga burilish = +
+static float yawStart = 0.0f;
+static bool gyroOk = false;
 
 static RobotMode mode = MODE_STOP;
 static bool monitorOn = false;
@@ -218,9 +270,153 @@ static void printTelemetry(uint8_t bits, float err, int cnt) {
     binStr[i] = (bits & (1u << (NUM_SENSORS - 1 - i))) ? '1' : '0';
   }
   binStr[NUM_SENSORS] = '\0';
-  const char *mStr = (mode == MODE_LINE) ? "LINE" : (mode == MODE_MANUAL ? "MANUAL" : "STOP");
-  Serial.printf("SENS:%s CNT:%d ERR:%+.2f L:%d R:%d MODE:%s\n",
-                binStr, cnt, err, appliedL, appliedR, mStr);
+  const char *mStr = (mode == MODE_LINE) ? "LINE" :
+                     (mode == MODE_MANUAL ? "MANUAL" : (mode == MODE_JUNCTION ? "JUNCTION" : "STOP"));
+  Serial.printf("SENS:%s CNT:%d ERR:%+.2f L:%d R:%d MODE:%s JN:%d",
+                binStr, cnt, err, appliedL, appliedR, mStr, junctionCount);
+  if (gyroOk) Serial.printf(" YAW:%+.1f", yaw);
+  Serial.print("\n");
+}
+
+// ======================= GIROSKOP (MPU-6050) =====================
+#if USE_MPU6050
+static float gyroBias = 0.0f;
+
+static void mpuWrite(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+static bool mpuReadGz(int16_t *gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x47);                       // GYRO_ZOUT_H
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)2) != 2) return false;
+  *gz = (int16_t)((Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+static void gyroSetup() {
+  Wire.begin(MPU_SDA_PIN, MPU_SCL_PIN);
+  Wire.setClock(400000);
+  mpuWrite(0x6B, 0x00);                   // uyg'otish
+  mpuWrite(0x1A, 0x03);                   // DLPF ~44 Hz
+  mpuWrite(0x1B, 0x00);                   // +-250 dps, 131 LSB/(daraja/s)
+  delay(100);
+  // Robot qimirlamay turganda 1 soniya davomida nol nuqtani o'lchash
+  long sum = 0;
+  int n = 0;
+  for (int i = 0; i < 400; i++) {
+    int16_t gz;
+    if (mpuReadGz(&gz)) { sum += gz; n++; }
+    delay(2);
+  }
+  gyroOk = (n > 300);
+  gyroBias = gyroOk ? (float)sum / (float)n : 0.0f;
+  if (gyroOk) Serial.printf("GYRO:OK bias=%.1f\n", gyroBias);
+  else        Serial.printf("GYRO:ERR (%d/400 o'qildi)\n", n);
+}
+
+static void gyroUpdate(float dt) {
+  if (!gyroOk) return;
+  int16_t gz;
+  if (!mpuReadGz(&gz)) return;
+  float rate = ((float)gz - gyroBias) / 131.0f;
+  if (fabsf(rate) < 0.4f) rate = 0.0f;    // kichik siljishni yo'qotish
+  yaw += rate * dt;
+}
+#else
+static void gyroSetup() {}
+static void gyroUpdate(float) {}
+#endif
+
+// ======================= CHORRAHA BOSHQARUVI =====================
+static void enterJunction(unsigned long now) {
+  mode = MODE_JUNCTION;
+  jState = J_WAIT;
+  jSeen = 0;
+  junctionCount++;
+  outL = 0.0f;
+  outR = 0.0f;
+  setMotorsRaw(0, 0);
+  jT0 = now;
+  jLastReport = now;
+  Serial.printf("J,%d\n", junctionCount);
+}
+
+static void startTurn(char dir, unsigned long now) {
+  turnDir = dir;
+  jState = J_CROSS;
+  jT0 = now;
+  Serial.printf("OK:TURN=%c\n", dir);
+}
+
+static void finishTurn(unsigned long now) {
+  resetPidState();
+  lastErr = 0.0f;
+  lastSeenMs = now;
+  jCooldownUntil = now + JNC_COOLDOWN_MS;
+  mode = MODE_LINE;
+  Serial.printf("TURN_DONE,%c\n", turnDir);
+}
+
+static void stepJunction(unsigned long now, uint8_t bits) {
+  if (jState == J_WAIT) {
+    setMotorsRaw(0, 0);
+    digitalWrite(STATUS_LED_PIN, (now / 500) % 2);
+    if (now - jLastReport >= JNC_REPEAT_MS) {
+      jLastReport = now;
+      Serial.printf("J,%d\n", junctionCount);
+    }
+    return;
+  }
+
+  // Himoya (SLOW,0) - harakatni to'xtatib turamiz, vaqtni ham "muzlatamiz"
+  if (speedScale <= 0.01f) {
+    setMotorsRaw(0, 0);
+    jT0 += LOOP_MS;
+    return;
+  }
+
+  if (jState == J_CROSS) {
+    int v = (int)(baseSpeed * 0.75f * speedScale);
+    setMotorsRaw(applyDeadzone((float)v), applyDeadzone((float)v));
+    if (now - jT0 >= (unsigned long)crossMs) {
+      if (turnDir == 'S') {
+        finishTurn(now);
+        return;
+      }
+      jState = J_SPIN;
+      jT0 = now;
+      yawStart = yaw;
+    }
+    return;
+  }
+
+  // J_SPIN: L = chapga (chap g'ildirak orqaga), R va B = o'ngga
+  int s = applyDeadzone((float)spinPwm * (speedScale < 0.6f ? 0.6f : speedScale));
+  if (turnDir == 'L') setMotorsRaw(-s, s);
+  else                setMotorsRaw(s, -s);
+
+  unsigned long el = now - jT0;
+  bool center = (bits & CENTER_MASK) != 0;
+  float target = (turnDir == 'B') ? 180.0f : 90.0f;
+  bool done;
+  if (gyroOk) {
+    float turned = fabsf(yaw - yawStart);
+    done = (turned >= target - 25.0f && center) || (turned >= target + 30.0f);
+  } else {
+    unsigned long minMs = (turnDir == 'B') ? (unsigned long)minSpinMs * 2UL + 200UL : (unsigned long)minSpinMs;
+    done = (el >= minMs && center);
+  }
+  if (done) {
+    finishTurn(now);
+  } else if (el > TURN_TIMEOUT_MS) {
+    stopAll();
+    Serial.println("ERR:TURN_TIMEOUT");
+  }
 }
 
 // ======================= SERIAL BUYRUQLAR ========================
@@ -242,8 +438,48 @@ static void handleLine(char *line) {
     lastErr = 0.0f;
     lastSeenMs = millis();
     speedScale = 1.0f;
+    jSeen = 0;
+    jCooldownUntil = millis() + JNC_COOLDOWN_MS;   // bekatdan chiqishda o'z chizig'ini sanamaslik
     mode = MODE_LINE;
     Serial.println("OK:LINE");
+    return;
+  }
+  if (strncmp(line, "JNC,", 4) == 0) {
+    junctionMode = (atoi(line + 4) != 0);
+    jSeen = 0;
+    Serial.printf("OK:JNC=%d\n", junctionMode ? 1 : 0);
+    return;
+  }
+  if (strncmp(line, "TURN,", 5) == 0) {
+    char d = line[5];
+    if (d >= 'a' && d <= 'z') d = d - 'a' + 'A';
+    if (d != 'L' && d != 'R' && d != 'S' && d != 'B') {
+      Serial.println("ERR:TURN_DIR");
+    } else if (mode != MODE_JUNCTION || jState != J_WAIT) {
+      Serial.println("ERR:NOT_AT_JUNCTION");
+    } else {
+      startTurn(d, millis());
+    }
+    return;
+  }
+  if (strncmp(line, "JCFG,", 5) == 0) {
+    int c = crossMs, s = spinPwm, m = minSpinMs;
+    if (sscanf(line + 5, "%d,%d,%d", &c, &s, &m) == 3) {
+      crossMs = constrain(c, 0, 2000);
+      spinPwm = constrain(s, 0, 255);
+      minSpinMs = constrain(m, 0, 3000);
+      Serial.printf("OK:JCFG=%d,%d,%d\n", crossMs, spinPwm, minSpinMs);
+    }
+    return;
+  }
+  if (strcmp(line, "GYRO") == 0) {
+    if (gyroOk) Serial.printf("YAW:%+.1f\n", yaw);
+    else Serial.println("ERR:NO_GYRO");
+    return;
+  }
+  if (strcmp(line, "GZERO") == 0) {
+    yaw = 0.0f;
+    Serial.println("OK:GZERO");
     return;
   }
   if (strcmp(line, "READ") == 0) {
@@ -331,6 +567,14 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
     setMotorsRaw(0, 0);
     digitalWrite(STATUS_LED_PIN, (now / 150) % 2);
     return;
+  }
+
+  if (cnt < 7) jSeen = 0;
+  if (cnt >= 7 && junctionMode && (long)(now - jCooldownUntil) >= 0) {
+    if (++jSeen >= JNC_DEBOUNCE) {
+      enterJunction(now);
+      return;
+    }
   }
 
   if (cnt > 0) {
@@ -421,6 +665,7 @@ void setup() {
 
   stopAll();
   Serial.begin(SERIAL_BAUD);
+  gyroSetup();
   lastLoopMs = millis();
   lastTelMs = millis();
   Serial.println("READY:ESP32_LINE8");
@@ -449,12 +694,15 @@ void loop() {
 
   if (now - lastLoopMs >= LOOP_MS) {
     lastLoopMs = now;
+    gyroUpdate((float)LOOP_MS / 1000.0f);
     float err = 0.0f;
     int cnt = 0;
     uint8_t bits = readLineSensor(&err, &cnt);
 
     if (mode == MODE_LINE) {
       stepLineFollower(now, err, cnt);
+    } else if (mode == MODE_JUNCTION) {
+      stepJunction(now, bits);
     }
 
     if (monitorOn && (now - lastTelMs >= TELEMETRY_MS)) {

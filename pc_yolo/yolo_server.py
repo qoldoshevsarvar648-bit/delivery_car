@@ -5,8 +5,13 @@ Pi 3 (32-bit OS) da YOLO ~6 s/kadr ishlaydi; kompyuterda esa ~20-40 ms.
 Robot xavfsizligi bunga bog'liq emas: server o'chsa, Pi chuqurlik sensori bilan ishlashda davom etadi.
 
 Ishga tushirish (Windows):
-    py yolo_server.py                 # 0.0.0.0:8765, models/yolov8n_640.onnx
+    py yolo_server.py                 # 0.0.0.0:8765, models/yolo11n_640.onnx (yo'q bo'lsa yolov8n_640)
     py yolo_server.py --port 8765 --model models/yolov8n_640.onnx --size 480 640
+
+YOLO11n modelini qayta eksport qilish (kompyuterda, bir marta):
+    pip install ultralytics
+    yolo export model=yolo11n.pt format=onnx imgsz=480,640 opset=12 simplify=True
+    -> yolo11n.onnx ni models/yolo11n_640.onnx deb saqlang
 Kerak: Python 3 + numpy + opencv-python (pip install numpy opencv-python)
 Birinchi ishga tushganda Windows "Firewall" ruxsat so'raydi - "Private networks" (uy tarmog'i) ni tanlang.
 
@@ -43,7 +48,8 @@ def main():
     ap = argparse.ArgumentParser(description="Kinect Robot uchun YOLO serveri")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--model", default=os.path.join(HERE, "models", "yolov8n_640.onnx"))
+    v11 = os.path.join(HERE, "models", "yolo11n_640.onnx")
+    ap.add_argument("--model", default=v11 if os.path.exists(v11) else os.path.join(HERE, "models", "yolov8n_640.onnx"))
     ap.add_argument("--size", type=int, nargs=2, default=[480, 640], metavar=("H", "W"),
                     help="model kirish o'lchami (eksport qilinganidek)")
     ap.add_argument("--conf", type=float, default=0.35)

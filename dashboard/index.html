@@ -198,7 +198,7 @@
   .row.between { justify-content: space-between; }
 
   input[type="range"] { accent-color: var(--accent); cursor: pointer; }
-  input[type="text"], input[type="number"] {
+  input[type="text"], input[type="number"], select {
     background: #0d141e;
     color: var(--text);
     border: 1px solid var(--border);
@@ -384,7 +384,7 @@
 
     <div class="card">
       <div class="row between">
-        <strong style="font-size:13px">Topilgan predmetlar (YOLOv8)</strong>
+        <strong style="font-size:13px">Topilgan predmetlar (YOLO)</strong>
         <span id="yoloInfo" style="font-size:11.5px;color:var(--muted)">kutilmoqda...</span>
       </div>
       <div id="objList" class="obj-list">
@@ -424,6 +424,24 @@
         </label>
         <span id="guardText" style="font-size:12px;color:var(--muted)">Tayyor</span>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">Yetkazib berish (bekatlar)</strong>
+        <span id="misState" style="font-size:11.5px;color:var(--muted)">xarita yuklanmoqda...</span>
+      </div>
+      <div class="row">
+        <label class="fld">Robot turgan joy<select id="misStart" onchange="fillFacing()"></select></label>
+        <label class="fld">Qaragan tomoni<select id="misFacing"></select></label>
+        <label class="fld">Manzil<select id="misGoal"></select></label>
+      </div>
+      <div class="row">
+        <button class="btn green" style="flex:1" onclick="missionStart()">YUBOR</button>
+        <button class="btn red" style="flex:1" onclick="missionStop()">BEKOR QILISH</button>
+      </div>
+      <div id="misInfo" style="font-size:12px;color:var(--muted)">--</div>
+      <div id="misTags" style="font-size:11.5px;color:var(--muted)">AprilTag: --</div>
     </div>
 
     <div class="card">
@@ -852,9 +870,84 @@ async function pollState() {
     if (e.log && e.log.length) {
       document.getElementById("logBox").textContent = e.log.join("\n");
     }
+
+    updateMission(st.mission, k.markers || [], e);
   } catch (_) {}
 }
 
+// ---------------- Yetkazib berish (routes.json) ----------------
+let routeMap = null;
+const TURN_UZ = { L: "chapga", R: "o'ngga", S: "to'g'riga", B: "orqaga", STOP: "to'xtash" };
+const MIS_UZ = { idle: "kutishda", running: "yo'lda", done: "yetib keldi", failed: "to'xtatildi" };
+
+function nodeName(id) {
+  return routeMap && routeMap.nodes[id] ? routeMap.nodes[id].name : id;
+}
+
+function fillSelect(el, ids) {
+  const keep = el.value;
+  el.innerHTML = ids.map(id => `<option value="${id}">${nodeName(id)} (${id})</option>`).join("");
+  if (ids.includes(keep)) el.value = keep;
+}
+
+function fillFacing() {
+  if (!routeMap) return;
+  const s = document.getElementById("misStart").value;
+  const nb = routeMap.edges.filter(e => e[0] === s || e[1] === s).map(e => e[0] === s ? e[1] : e[0]);
+  fillSelect(document.getElementById("misFacing"), nb);
+}
+
+async function loadRoute() {
+  try {
+    const r = await (await fetch("/api/route")).json();
+    if (!r.ok) {
+      document.getElementById("misState").textContent = r.error || "xarita yo'q";
+      return;
+    }
+    routeMap = r.map;
+    const all = Object.keys(routeMap.nodes);
+    const stations = all.filter(id => routeMap.nodes[id].station);
+    fillSelect(document.getElementById("misStart"), all);
+    fillSelect(document.getElementById("misGoal"), stations.length ? stations : all);
+    fillFacing();
+    document.getElementById("misState").textContent = `${all.length} tugun, ${routeMap.edges.length} yo'l`;
+  } catch (_) {
+    setTimeout(loadRoute, 3000);
+  }
+}
+
+async function missionStart() {
+  const body = {
+    action: "start",
+    start: document.getElementById("misStart").value,
+    facing: document.getElementById("misFacing").value,
+    goal: document.getElementById("misGoal").value
+  };
+  const r = await postJson("/api/mission", body);
+  appendLog(r.ok ? "Missiya boshlandi" : "Missiya xatosi: " + r.error);
+}
+
+async function missionStop() {
+  await postJson("/api/mission", { action: "stop" });
+  appendLog("Missiya bekor qilindi");
+}
+
+function updateMission(m, markers, e) {
+  if (m) {
+    document.getElementById("misState").textContent = "Holat: " + (MIS_UZ[m.state] || m.state);
+    let info = m.message || "--";
+    if (m.state === "running" && m.next) {
+      info = `${nodeName(m.at)} → ${nodeName(m.next)} (u yerda: ${TURN_UZ[m.next_turn] || m.next_turn}) · ${info}`;
+    }
+    document.getElementById("misInfo").textContent = info;
+  }
+  const tags = markers.map(t => `#${t.id}${t.dist != null ? " " + Number(t.dist).toFixed(1) + " m" : ""}`);
+  const yaw = e && e.yaw != null ? ` · Giroskop: ${Number(e.yaw).toFixed(0)}°` : "";
+  document.getElementById("misTags").textContent =
+    "AprilTag: " + (tags.length ? tags.join(", ") : "ko'rinmayapti") + ` · Chorrahalar: ${e ? e.junctions || 0 : 0}` + yaw;
+}
+
+loadRoute();
 setInterval(pollState, 250);
 pollState();
 </script>

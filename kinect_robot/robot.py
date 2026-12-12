@@ -49,6 +49,9 @@ DEFAULTS = {
     # Ovozli xabarlar: espeak-ng -> Pi 3.5 mm chiqish (Kinect'da dinamik yo'q)
     "speech": True, "speech_voice": "uz", "speech_speed": 145, "speech_volume": 160,
     "speech_device": "auto", "announce": True,
+    # AprilTag (tag36h11) belgilari: chorraha va bekatlarni tanish. tag_size - chop etilgan
+    # belgining qora kvadrati tomoni (metr), masofani hisoblash uchun.
+    "markers": True, "tag_size": 0.10, "markers_fps": 3, "markers_hold": 1.0, "markers_scale": 0.5,
 }
 
 MODE_SPEECH = {STOP: "To'xtadim", MANUAL: "Qo'lda boshqaruv", AUTO: "Avtomatik rejim. Yo'lga chiqdim"}
@@ -82,6 +85,7 @@ class App(object):
         self._fps_t = 0.0
         self.log_lines = []
         self.detector = None          # main() da yaratiladi (YOLO)
+        self.markers = None           # markers.MarkerDetector (AprilTag)
         self.audio = None             # audio.AudioAnalyzer (mikrofonlar)
         self.speaker = None           # speech.Speaker (ovozli xabarlar)
         self._last_reason = None
@@ -165,6 +169,8 @@ class App(object):
             "audio": self.audio.status() if self.audio else None,
             "speech": self.speaker.status() if self.speaker else None,
             "sensors": self.sensors(),
+            "markers": self.markers.current() if self.markers else [],
+            "markers_status": self.markers.status() if self.markers else {"enabled": False, "state": "yo'q"},
         }
 
     def sensors(self):
@@ -331,6 +337,11 @@ def main():
     app.detector = Detector(app)
     if app.detector.enabled:
         app.detector.set_enabled(True)
+    from markers import MarkerDetector
+    app.markers = MarkerDetector(app)
+    app.markers.start()
+    if app.markers.enabled:
+        app.log("AprilTag belgilari: yoqilgan (%s, %.0f sm)" % ("tag36h11", app.markers.tag_size * 100))
     if not args.no_web:
         from web import serve
         serve(app, cfg["web_host"], int(cfg["web_port"]))
