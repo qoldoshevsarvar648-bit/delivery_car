@@ -1,0 +1,19 @@
+{
+  "_izoh": "Namuna xarita. x, y - metrda (+y yuqori). tag - shu tugundagi AprilTag (tag36h11) raqami. Har bir tugunda polga ko'ndalang chiziq chiziladi. edges: [tugun1, tugun2] yoki [tugun1, tugun2, uzunlik_m].",
+  "nodes": {
+    "OMBOR": {"name": "Ombor", "x": 0.0, "y": 0.0, "tag": 1, "station": true},
+    "J1": {"name": "Chorraha 1", "x": 2.0, "y": 0.0, "tag": 2},
+    "J2": {"name": "Chorraha 2", "x": 4.0, "y": 0.0, "tag": 3},
+    "A": {"name": "Bekat A", "x": 2.0, "y": 2.0, "tag": 4, "station": true},
+    "B": {"name": "Bekat B", "x": 4.0, "y": 2.0, "tag": 5, "station": true},
+    "C": {"name": "Bekat C", "x": 4.0, "y": -2.0, "tag": 6, "station": true}
+  },
+  "edges": [
+    ["OMBOR", "J1"],
+    ["J1", "J2"],
+    ["J1", "A"],
+    ["J2", "B"],
+    ["J2", "C"],
+    ["A", "B"]
+  ]
+}

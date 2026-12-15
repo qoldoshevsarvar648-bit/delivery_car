@@ -10,6 +10,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from server import EspBridge, KinectPoller, LidarGuard   # noqa: E402
+from mission import Mission                            # noqa: E402
+from route import RouteMap                             # noqa: E402
 
 DT = 0.12
 
@@ -147,6 +149,44 @@ class CommandTest(unittest.TestCase):
         self.p.last_ok_t = 0
         self.p.command("GO")
         self.assertEqual(self.port.scale, 1.0)
+
+
+class MergeTest(CommandTest):
+    """Bekatlar (missiya) va qo'lda haydash bloki himoya bilan birga ishlashi."""
+
+    def test_guard_holds_robot_during_junction_turn(self):
+        self.p.command("GO")
+        self.esp.mode = "JUNCTION"               # chorrahada burilyapti
+        self.feed(3, front=0.6)
+        self.assertEqual(self.port.scale, 0.0)
+
+    def test_mission_start_respects_guard(self):
+        m = Mission(self.esp, RouteMap.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "routes.json")),
+                    go=lambda: self.p.command("GO"))
+        self.feed(3, front=0.6)
+        m.start("OMBOR", "J1", "C")
+        self.assertEqual(self.port.scale, 0.0)
+        self.assertFalse(self.port.moved)
+
+    def test_manual_forward_blocked_but_reverse_allowed(self):
+        self.p.ok = True
+        self.feed(3, front=0.6)
+        self.assertIsNotNone(self.p.manual_block("M,140,140"))
+        self.assertIsNone(self.p.manual_block("M,-140,-140"))
+        self.assertIsNone(self.p.manual_block("M,-119,119"))
+
+    def test_held_forward_is_cut_when_obstacle_appears(self):
+        self.p.ok = True
+        self.esp.drive_filter = lambda c: self.p.manual_block(c) is not None
+        self.esp.running = True
+        import threading
+        threading.Thread(target=self.esp._drive_loop, daemon=True).start()
+        self.esp.set_drive("a", "M,140,140")
+        time.sleep(0.25)
+        self.feed(3, front=0.6)                  # to'siq brauzerning keyingi buyrug'idan oldin paydo bo'ldi
+        time.sleep(0.25)
+        self.esp.running = False
+        self.assertEqual(self.port.log[-1][1], "M,0,0")
 
 
 class DriveTest(unittest.TestCase):

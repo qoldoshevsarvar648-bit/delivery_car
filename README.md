@@ -25,8 +25,8 @@ Ikki motorli (markaziy differensial haydovchi + 4 ta burchakda erkin caster g'il
 | `esp32_line_follower/` | **Asosiy ESP32 proshivkasi:** 8-kanalli IR sensor (`D1..D8`) orqali 200 Hz PID chiziq kuzatish + 2× BTS7960 boshqaruvi + USB Serial buyruqlari |
 | `esp32_motor_controller/` | Faqat 2× BTS7960 / L298N motor drayverlari uchun oddiy Serial kontroller (`M,<L>,<R>`) |
 | `kinect_robot/` | **Raspberry Pi 3:** `libfreenect` orqali Kinect chuqurlik (LiDAR), RGB/IR kamera, tilt/akselerometr, o'zbekcha `espeak-ng` ovoz va `:8080` API |
-| `dashboard/` | **Yagona veb-interfeys (`:8090`):** RGB/Chuqurlik/2D Xarita/Yonma-yon oqim, jonli `D1..D8` monitor, `W/A/S/D` haydash, YOLOv8, Gapirish va **LiDAR + Odamdan Avto-Himoya** |
-| `pc_yolo/` | **Kompyuterdagi YOLOv8 serveri (`:8765`):** `yolov8n_640.onnx` (640×480) orqali tez obyekt aniqlash |
+| `dashboard/` | **Yagona veb-interfeys (`:8090`):** RGB/Chuqurlik/2D Xarita/Yonma-yon oqim, jonli `D1..D8` monitor, `W/A/S/D` haydash, YOLO, Gapirish, **LiDAR + Odamdan Avto-Himoya** va **bekatlar bo'yicha yetkazib berish** (`routes.json`) |
+| `pc_yolo/` | **Kompyuterdagi YOLO serveri (`:8765`):** `yolo11n_640.onnx` (640×480; yo'q bo'lsa `yolov8n_640.onnx`) orqali tez obyekt aniqlash |
 | `requirements.txt` | Kompyuter uchun kerakli Python kutubxonalari |
 
 ---
@@ -54,12 +54,28 @@ cd ~/delivery_car && bash dashboard/install_pi_service.sh
 ```
 Brauzerda oching: `http://<raspberry-pi-ip>:8090` *(masofaviy ulanish uchun Tailscale orqali Pi IP si; sheriklarga ham Tailscale Admin Console → Share orqali ruxsat berish mumkin).*
 
-### 4. Kompyuterda YOLOv8 serverini yoqish (ixtiyoriy)
+### 4. Kompyuterda YOLO serverini yoqish (ixtiyoriy)
 ```powershell
 cd pc_yolo
 .\start_yolo_server.bat
 ```
 Raspberry Pi dagi `kinect_robot/config.json` da `"yolo": true` va `"yolo_server": "http://<kompyuter-ip>:8765"` ko'rsatiladi. Server o'chiq bo'lsa ham Pi chuqurlik sensori bilan ishlashda davom etadi.
+
+---
+
+## Bekatlar bo'yicha yetkazib berish
+
+Robot chiziqlar tarmog'i bo'yicha bekatdan bekatga boradi. Enkoder kerak emas.
+
+1. **Polda:** har bir chorraha va bekatda ko'ndalang chiziq (8 ta datchikning hammasi qora ko'radigan) bo'ladi. Yoniga AprilTag `tag36h11` belgisi (standart: qora kvadrat 10 sm, `tag_size`) qo'yiladi.
+2. **Xarita:** `dashboard/routes.json` da tugunlar (`x`, `y` metrda, `tag` raqami, `station`) va yo'llar yoziladi. Burilish yo'nalishi koordinatalardan hisoblanadi.
+3. **Dashboard:** "Yetkazib berish" kartasida robot turgan joy, qaragan tomoni va manzil tanlanib, **YUBOR** bosiladi.
+4. **ESP32:** `JNC,1` rejimida har bir ko'ndalang chiziqda to'xtab `J,<n>` yuboradi. Pi `TURN,<L|R|S|B>` bilan javob beradi, manzilda esa `S` yuboradi.
+5. **Kinect:** AprilTag belgilarini 3 kadr/s tekshiradi. Chorraha sezilmay qolsa, keyingi belgi bo'yicha hisobni tuzatadi.
+
+Giroskop (ixtiyoriy, MPU-6050): `SDA = GPIO 16`, `SCL = GPIO 17`, `VCC = 3.3V`, proshivkada `USE_MPU6050 1`. Giroskopsiz burilish vaqt va markaziy datchiklar (D4/D5) bo'yicha tugaydi.
+
+Sinov (apparatsiz): `python dashboard/test_route.py`
 
 ---
 
