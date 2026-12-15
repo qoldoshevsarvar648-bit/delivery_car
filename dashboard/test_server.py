@@ -189,6 +189,63 @@ class MergeTest(CommandTest):
         self.assertEqual(self.port.log[-1][1], "M,0,0")
 
 
+class LineSensorTest(unittest.TestCase):
+    """ESP32 telemetriyasi: POL, qayta yonish, "hamma datchik qora" xatosi."""
+
+    def setUp(self):
+        self.esp = EspBridge("", 115200)
+        self.port = self.esp.ser = FakePort(self.esp)
+        self.esp.connected = True
+
+    def test_pol_comes_from_telemetry(self):
+        self.esp.pol = 0                         # panel eski qiymatni eslab qolgan
+        self.esp._parse_line("SENS:00011000 CNT:2 ERR:+0.00 L:0 R:0 MODE:STOP JN:0 POL:1")
+        self.assertEqual((self.esp.pol, self.esp.bits, self.esp.cnt), (1, "00011000", 2))
+
+    def test_old_firmware_telemetry_still_parses(self):
+        self.esp._parse_line("SENS:01100000 CNT:2 ERR:-0.57 L:0 R:0 MODE:LINE")
+        self.assertEqual((self.esp.bits, self.esp.err, self.esp.mode), ("01100000", -0.57, "LINE"))
+
+    def test_reboot_restores_monitor_and_pol(self):
+        self.esp.mode, self.esp.pol = "LINE", 0
+        self.esp._parse_line("READY:ESP32_LINE8 POL:1")
+        time.sleep(0.1)
+        self.assertEqual((self.esp.mode, self.esp.pol), ("STOP", 1))
+        self.assertIn("MON,1", [c for _, c in self.port.log])
+        self.assertTrue(any("qayta ishga tushdi" in x for x in self.esp.log))
+
+    def test_all_line_error_explained(self):
+        self.esp.mode = "LINE"
+        self.esp._parse_line("ERR:ALL_LINE")
+        self.assertEqual(self.esp.mode, "STOP")
+        self.assertTrue(any("POL teskari" in x for x in self.esp.log))
+
+    def test_unknown_lines_do_not_crash(self):
+        for line in ("J,3", "OK:TURN=L", "GYRO:OK bias=1.0", "::", "PONG", "ERR:POL_AUTO HIGH=8/8 - x"):
+            self.esp._parse_line(line)
+
+    def test_camera_source_from_telemetry_and_ready(self):
+        self.esp._parse_line("SENS:00011000 CNT:2 ERR:+0.05 L:90 R:80 MODE:LINE JN:0 POL:1 SRC:CAM")
+        self.assertEqual((self.esp.src, self.esp.mode), ("CAM", "LINE"))
+        self.esp._parse_line("READY:ESP32_LINE8 POL:1")          # eski proshivka
+        self.assertEqual(self.esp.src, "IR")
+        self.esp._parse_line("OK:SRC=CAM")
+        self.assertEqual(self.esp.snapshot()["src"], "CAM")
+
+    def test_camera_lost_stops_and_explains(self):
+        self.esp.mode = "LINE"
+        self.esp._parse_line("ERR:CAM_LOST")
+        self.assertEqual(self.esp.mode, "STOP")
+        self.assertTrue(any("kamerasi" in x for x in self.esp.log))
+
+    def test_camera_frames_are_not_logged(self):
+        before = len(self.esp.log)
+        for _ in range(30):
+            self.esp.send("V,0.120,1")
+        self.assertEqual(len(self.esp.log), before)
+        self.assertEqual(self.port.log[-1][1], "V,0.120,1")
+
+
 class DriveTest(unittest.TestCase):
     def setUp(self):
         self.esp = EspBridge("", 115200)

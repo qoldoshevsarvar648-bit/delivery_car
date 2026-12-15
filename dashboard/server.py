@@ -35,12 +35,32 @@ from mission import Mission              # noqa: E402
 
 SENS_RE = re.compile(
     r"SENS:([01]{8})\s+CNT:(\d+)\s+ERR:([+-]?\d+(?:\.\d+)?)\s+L:(-?\d+)\s+R:(-?\d+)\s+MODE:(\w+)"
-    r"(?:\s+JN:(\d+))?(?:\s+YAW:([+-]?\d+(?:\.\d+)?))?"
+    r"(?:\s+JN:(\d+))?(?:\s+YAW:([+-]?\d+(?:\.\d+)?))?(?:\s+POL:([01]))?(?:\s+SRC:(CAM|IR))?"
 )
+
+LINE_CAM_IMPORT_ERROR = None
+try:                                     # Pi'da: sudo apt install python3-opencv
+    from line_cam import LineCamera
+except ImportError as _e:                # noqa - kamera kutubxonasi bo'lmasa panel ishlayveradi
+    LineCamera = None
+    LINE_CAM_IMPORT_ERROR = "OpenCV/numpy o'rnatilmagan (sudo apt install python3-opencv): %s" % _e
 
 
 # Himoya SLOW yuboradigan rejimlar: chiziq kuzatish va chorrahadan o'tish/burilish
 ACTIVE_MODES = ("LINE", "JUNCTION")
+
+
+# ESP32 xabarlari uchun o'zbekcha tushuntirish (panel logida)
+LINE_HINTS = {
+    "ERR:ALL_LINE": "Hamma datchik 1.5 s dan ko'p qora ko'rdi - robot to'xtatildi. Oq pol ham chiziq "
+                    "deb o'qilyapti: POL teskari bo'lishi mumkin (POL AUTO tugmasini sinang).",
+    "ERR:POL_AUTO": "POL AUTO: chiziqni D4/D5 ostiga qo'ying, qolgan datchiklar oq polda tursin.",
+    "READY:ESP32_LINE8": "ESP32 qayta ishga tushdi. Motor yurganda bo'lsa - quvvat (batareya/GND) "
+                         "tushib ketyapti.",
+    "ERR:NO_CAM": "GO bajarilmadi: chiziq kamerasidan ma'lumot kelmayapti. USB kamera ulanganini va "
+                  "panelda 'Chiziq kamerasi' tasviri borligini tekshiring.",
+    "ERR:CAM_LOST": "Chiziq kamerasi 0.4 s dan ko'p jim qoldi - robot xavfsizlik uchun to'xtatildi.",
+}
 
 
 class EspBridge:
@@ -67,6 +87,7 @@ class EspBridge:
         self.right = 0
         self.mode = "STOP"
         self.pol = 1
+        self.src = None              # "CAM" yoki "IR" - chiziqni nima aniqlayapti (ESP32 aytadi)
         self.speed_scale = 1.0
         self.last_rx = 0.0
         self.log = []
@@ -176,7 +197,7 @@ class EspBridge:
                 self.ser.flush()
             except Exception as e:
                 return False, str(e)
-        if not cmd.startswith("M,") and not cmd.startswith("SLOW,"):
+        if not cmd.startswith(("M,", "SLOW,", "V,")):          # tez-tez takrorlanadiganlar logga yozilmaydi
             self._add_log("ESP <- " + cmd)
         return True, "OK"
 
@@ -194,6 +215,10 @@ class EspBridge:
                     self.junctions = int(m.group(7))
                 if m.group(8) is not None:
                     self.yaw = float(m.group(8))
+                if m.group(9) is not None:
+                    self.pol = int(m.group(9))
+                if m.group(10) is not None:
+                    self.src = m.group(10)
                 self.last_rx = time.time()
             return
         for fn in list(self.listeners):
@@ -205,6 +230,20 @@ class EspBridge:
             self.last_rx = time.time()
             if line.startswith("OK:POL="):
                 self.pol = int(line.split("=", 1)[1])
+            elif line.startswith("READY:"):
+                # ESP32 qayta yondi (ko'pincha motor yurganda quvvat tushib ketadi):
+                # telemetriya o'chib qoladi - D1..D8 panelda "qotib" qolmasin
+                self.mode, self.left, self.right = "STOP", 0, 0
+                pm = re.search(r"POL:([01])", line)
+                if pm:
+                    self.pol = int(pm.group(1))
+                sm = re.search(r"SRC:(CAM|IR)", line)
+                self.src = sm.group(1) if sm else "IR"      # eski proshivka - faqat IR datchik
+                threading.Thread(target=self._after_reset, daemon=True).start()
+            elif line in ("ERR:ALL_LINE", "ERR:CAM_LOST"):
+                self.mode = "STOP"
+            elif line.startswith("OK:SRC="):
+                self.src = line.split("=", 1)[1]
             elif line.startswith("OK:SLOW="):
                 self.speed_scale = float(line.split("=", 1)[1])
             elif line == "OK:LINE":
@@ -216,6 +255,13 @@ class EspBridge:
                 self.right = 0
         if line not in ("PONG", "OK:MON=1"):
             self._add_log("ESP -> " + line)
+        key = re.match(r"[A-Z]+:[A-Z0-9_]+", line)
+        hint = LINE_HINTS.get(key.group(0)) if key else None
+        if hint:
+            self._add_log(hint)
+
+    def _after_reset(self):
+        self.send("MON,1")
 
     def _run(self):
         while self.running:
@@ -290,6 +336,7 @@ class EspBridge:
                 "right": self.right,
                 "mode": self.mode,
                 "pol": self.pol,
+                "src": self.src,
                 "speed_scale": self.speed_scale,
                 "junctions": self.junctions,
                 "yaw": self.yaw,
@@ -625,7 +672,7 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(poller, esp):
+def make_handler(poller, esp, linecam=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -660,6 +707,8 @@ def make_handler(poller, esp):
                 snap = poller.snapshot()
                 snap["esp"] = esp.snapshot()
                 snap["mission"] = poller.mission.snapshot() if poller.mission else None
+                snap["line_cam"] = (linecam.snapshot() if linecam is not None
+                                    else {"ok": False, "error": LINE_CAM_IMPORT_ERROR})
                 snap["ts"] = time.time()
                 self._send_json(200, snap)
                 return
@@ -668,6 +717,14 @@ def make_handler(poller, esp):
                 m = poller.mission
                 self._send_json(200, {"ok": m is not None, "map": m.map.as_dict() if m else None,
                                       "error": None if m else "routes.json yuklanmagan"})
+                return
+
+            if u.path == "/api/linecam.jpg":
+                data = linecam.jpeg() if linecam is not None else None
+                if data:
+                    self._send_bytes(200, data, "image/jpeg")
+                else:                                   # birinchi so'rov rasmni yoqadi, keyingisida keladi
+                    self._send_json(503, {"ok": False, "error": "kadr yo'q"})
                 return
 
             if u.path == "/api/kinect/frame.jpg":
@@ -774,6 +831,21 @@ def make_handler(poller, esp):
                     self._send_json(200, {"ok": False, "error": str(e), "mission": m.snapshot()})
                 return
 
+            if u.path == "/api/linecam":
+                if linecam is None:
+                    self._send_json(200, {"ok": False, "error": LINE_CAM_IMPORT_ERROR})
+                    return
+                try:
+                    if "min_contrast" in data:
+                        linecam.min_contrast = max(4.0, min(80.0, float(data["min_contrast"])))
+                    if "flip" in data:
+                        linecam.flip = bool(data["flip"])
+                except (TypeError, ValueError) as e:
+                    self._send_json(400, {"ok": False, "error": str(e)})
+                    return
+                self._send_json(200, {"ok": True, "line_cam": linecam.snapshot()})
+                return
+
             if u.path == "/api/config":
                 if "serial_port" in data:
                     esp.set_port(str(data["serial_port"]))
@@ -799,6 +871,11 @@ def parse_args():
     p.add_argument("--serial-port", default=os.environ.get("ESP_SERIAL_PORT", "" if is_win else "/dev/ttyUSB0"))
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--routes", default=ROUTES_PATH, help="bekatlar va chorrahalar xaritasi (JSON)")
+    p.add_argument("--line-cam", default=os.environ.get("LINE_CAM", "auto"),
+                   help="chiziq kamerasi: auto (Linux'da birinchi USB kamera), 0/1/... yoki /dev/videoN, off")
+    p.add_argument("--line-flip", action="store_true", help="kamera tasviri ko'zgudek teskari bo'lsa")
+    p.add_argument("--line-contrast", type=float, default=14.0,
+                   help="chiziq va pol orasidagi eng kam yorqinlik farqi (0-255)")
     return p.parse_args()
 
 
@@ -816,8 +893,14 @@ def main():
     esp.drive_filter = lambda cmd: poller.manual_block(cmd) is not None
     esp.start()
     poller.start()
+    linecam = None
+    if LineCamera is not None:
+        linecam = LineCamera(esp, args.line_cam, flip=args.line_flip, min_contrast=args.line_contrast)
+        linecam.start()
+    else:
+        print("Chiziq kamerasi o'chiq: " + LINE_CAM_IMPORT_ERROR, flush=True)
 
-    srv = DashboardServer((args.host, args.port), make_handler(poller, esp))
+    srv = DashboardServer((args.host, args.port), make_handler(poller, esp, linecam))
 
     def _shutdown(signum, frame):
         poller.running = False
@@ -834,6 +917,8 @@ def main():
     try:
         srv.serve_forever()
     finally:
+        if linecam is not None:
+            linecam.stop()
         poller.stop()
         esp.stop()
         srv.server_close()

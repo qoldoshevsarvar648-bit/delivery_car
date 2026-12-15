@@ -446,9 +446,35 @@
 
     <div class="card">
       <div class="row between">
-        <strong style="font-size:13px">8-Kanalli Chiziq Sensori (D1..D8)</strong>
+        <strong style="font-size:13px">Chiziq kamerasi (USB)</strong>
+        <span id="lcState" style="font-size:12px;color:var(--muted)">--</span>
+      </div>
+      <img id="lcImg" alt="Chiziq kamerasi" style="width:100%;max-width:320px;aspect-ratio:4/3;background:#000;border-radius:8px;display:block;margin:0 auto;object-fit:contain">
+      <div class="row between" style="font-size:12.5px">
+        <span>Og'ish: <strong id="lcErr">--</strong></span>
+        <span>Kontrast: <strong id="lcContrast">--</strong></span>
+        <span>FPS: <strong id="lcFps">--</strong></span>
+      </div>
+      <div class="row between" style="font-size:12.5px;gap:8px">
+        <label style="flex:1" title="Chiziq va pol orasidagi eng kam yorqinlik farqi. Pol dog'lari chiziq deb olinsa - oshiring, chiziq ko'rinmasa - kamaytiring.">
+          Sezgirlik chegarasi: <strong id="lcMinVal">14</strong>
+          <input id="lcMin" type="range" min="4" max="60" step="1" value="14" style="width:100%"
+                 oninput="document.getElementById('lcMinVal').textContent=this.value" onchange="lineCamSet({min_contrast:+this.value})">
+        </label>
+        <button id="btnLcFlip" class="btn" onclick="lineCamSet({flip:!lcFlip})"
+                title="Chiziq chapda turganda og'ish musbat (+) chiqsa - bosing">Ko'zgu: yo'q</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted)">Qizil - topilgan chiziq, yashil - markaz. Chiziq robotning chap tomonida bo'lsa og'ish manfiy (−) bo'lishi kerak.</div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong id="sensTitle" style="font-size:13px">8-Kanalli Chiziq Sensori (D1..D8)</strong>
         <div class="row">
-          <button id="btnPol" class="btn" onclick="togglePol()">POL: 1</button>
+          <button id="btnPol" class="btn" onclick="togglePol()"
+                  title="Qora chiziq ustida datchik HIGH (1) yoki LOW (0) beradi">POL: 1</button>
+          <button class="btn" onclick="espCmd('POL,AUTO')"
+                  title="Robotni chiziq D4/D5 ostida turadigan qilib qo'yib bosing">POL AUTO</button>
           <button class="btn" onclick="espCmd('READ')">READ</button>
         </div>
       </div>
@@ -845,12 +871,61 @@ window.addEventListener("keyup", e => {
 window.addEventListener("blur", () => stopDrive(true));
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopDrive(true); });
 
+let lcFlip = false;
+let lcInit = false;
+let lcImgBusy = false;
+async function lineCamSet(body) {
+  try {
+    const r = await fetch("/api/linecam", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json();
+    if (!j.ok) addLocalLog("Chiziq kamerasi: " + (j.error || "xato"));
+  } catch (err) { addLocalLog("Chiziq kamerasi: " + err); }
+}
+function addLocalLog(msg) { console.warn(msg); }
+function renderLineCam(lc, src) {
+  if (!lc) return;
+  const el = document.getElementById("lcState");
+  if (!lc.ok) {
+    el.textContent = lc.error || "ulanmagan";
+    el.style.color = "var(--bad, #e55)";
+  } else {
+    el.textContent = `kamera ${lc.device} · ${lc.state}` + (src && src !== "CAM" ? " · ESP32 IR rejimida!" : "");
+    el.style.color = lc.state === "chiziq" ? "var(--ok, #3c6)" : (lc.state === "chorraha" ? "var(--warn, #fa3)" : "var(--muted)");
+  }
+  document.getElementById("lcErr").textContent = lc.err != null ? (lc.err >= 0 ? "+" : "") + lc.err.toFixed(2) : "--";
+  document.getElementById("lcContrast").textContent = lc.contrast != null ? Math.round(lc.contrast) : "--";
+  document.getElementById("lcFps").textContent = lc.fps != null ? lc.fps.toFixed(1) : "--";
+  if (!lcInit && lc.min_contrast != null) {
+    lcInit = true;
+    document.getElementById("lcMin").value = lc.min_contrast;
+    document.getElementById("lcMinVal").textContent = Math.round(lc.min_contrast);
+  }
+  if (lc.flip != null) {
+    lcFlip = !!lc.flip;
+    const b = document.getElementById("btnLcFlip");
+    b.textContent = "Ko'zgu: " + (lcFlip ? "ha" : "yo'q");
+    b.classList.toggle("active", lcFlip);
+  }
+  // Rasm faqat panel ochiq va kamera ishlayotganda so'raladi (Pi yuklamasini kamaytirish)
+  if (lc.ok && !document.hidden && !lcImgBusy) {
+    lcImgBusy = true;
+    const img = document.getElementById("lcImg");
+    const next = new Image();
+    next.onload = () => { img.src = next.src; lcImgBusy = false; };
+    next.onerror = () => { lcImgBusy = false; };
+    next.src = "/api/linecam.jpg?t=" + Date.now();
+  }
+}
+
 async function pollState() {
   try {
     const r = await fetch("/api/state");
     const st = await r.json();
     const k = st.kinect;
     const e = st.esp;
+    renderLineCam(st.line_cam, e && e.src);
+    document.getElementById("sensTitle").textContent = (e && e.src === "CAM")
+      ? "Chiziq holati (kameradan, D1..D8 ko'rinishida)" : "8-Kanalli Chiziq Sensori (D1..D8)";
     const g = st.guard;
     const c = st.config;
 

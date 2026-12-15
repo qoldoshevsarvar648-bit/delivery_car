@@ -20,7 +20,9 @@
  *   M,<chap>,<o'ng>      -> Qo'lda motor buyrug'i (-255..255, 500 ms watchdog bilan)
  *   PID,<kp>,<ki>,<kd>   -> Jonli PID sozlash (masalan PID,95,0,18)
  *   SPD,<base>,<min>,<max> -> Tezlik sozlash (masalan SPD,135,115,200)
- *   POL,<0|1>            -> Chiziq qutbliligi: 1 = chiziq ustida HIGH, 0 = LOW
+ *   POL,<0|1>            -> Chiziq qutbliligi: 1 = chiziq ustida HIGH, 0 = LOW (xotirada saqlanadi)
+ *   POL,AUTO             -> Qutblilikni o'zi aniqlash: robotni chiziq D4/D5 ostida turadigan
+ *                           qilib qo'ying (qolgan datchiklar oq polda), keyin yuboring
  *   READ                 -> D1..D8 holatini 1 marta chiqarish
  *   MON,<0|1>            -> Har 200 ms da telemetriya chiqarishni yoqish/o'chirish
  *   PING                 -> Javob: PONG
@@ -42,6 +44,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <Preferences.h>   // POL ni o'chib-yonganda ham eslab qolish (NVS)
 
 // ======================= GIROSKOP (IXTIYORIY) ====================
 #define USE_MPU6050     0     // 1 = MPU-6050 ulangan
@@ -77,12 +80,17 @@ static const int8_t  SENSOR_WEIGHTS[NUM_SENSORS] = {-35, -25, -15, -5, 5, 15, 25
 
 #define LINE_ACTIVE_HIGH  1   // Chiziq ustida D-pin HIGH chiqarsa 1, LOW chiqarsa 0
 #define STOP_ON_ALL_LINE  0   // 1 = hamma 8 ta datchik chiziq ko'rsa to'xtash
+// Ko'ndalang chiziq bir zumda o'tiladi. 7-8 datchik shundan uzoq "chiziq" ko'rsa - deyarli
+// har doim POL teskari (oq pol chiziq deb o'qilyapti): ko'r-ko'rona to'g'riga ketmasdan to'xtaymiz.
+#define ALL_LINE_MAX_MS   1500
 
 // ======================= BOSHQARUV PARAMETRLARI ==================
 #define LOOP_MS           5     // 200 Hz PID sikl
 #define MANUAL_WDT_MS     500   // Qo'lda rejim (M,...) uchun watchdog
 #define LOST_TIMEOUT_MS   800   // Chiziq yo'qolganda qidirish vaqti
 #define TELEMETRY_MS      200
+#define LINE_SOURCE_CAM   1     // 1 = chiziqni Pi'dagi USB kamera beradi ("V,err,holat"), 0 = IR datchik
+#define CAM_TIMEOUT_MS    400   // kamera xabari shuncha vaqt kelmasa - to'xtash (ko'r-ko'rona yurmaslik)
 
 static float kp = 95.0f;
 static float ki = 0.0f;
@@ -94,6 +102,15 @@ static int   maxSpeed    = 200;
 static float searchSpeed = 125.0f;
 static float speedScale  = 1.0f;
 static bool  lineActiveHigh = (LINE_ACTIVE_HIGH != 0);
+static Preferences prefs;
+static bool  allLineOn = false;
+static bool  camSource = (LINE_SOURCE_CAM != 0);
+static float camErr = 0.0f;
+static int   camState = 0;            // 0 chiziq yo'q, 1 chiziq, 2 chorraha (ko'ndalang chiziq)
+static unsigned long camMs = 0;       // oxirgi kamera xabari vaqti
+static unsigned long camPrevMs = 0;   // oldingi kadr vaqti (hosila uchun)
+static bool  camNew = false;          // yangi kadr keldi, PID hosilasi hali hisoblanmadi
+static unsigned long allLineT0 = 0;
 
 // ======================= ESP32 CORE 2.x / 3.x PWM ================
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -236,7 +253,31 @@ static void stopAll() {
 }
 
 // ======================= SENSOR O'QISH ===========================
+// Kamera natijasini IR datchik ko'rinishiga keltirish: qolgan mantiq (PID, chorraha, burilish) o'zgarmaydi
+static uint8_t readCamera(float *errOut, int *countOut) {
+  bool fresh = camMs != 0 && (millis() - camMs) < CAM_TIMEOUT_MS;
+  if (!fresh || camState == 0) {
+    *countOut = 0;
+    *errOut = lastErr;
+    return 0;
+  }
+  if (camState == 2) {
+    *countOut = NUM_SENSORS;
+    *errOut = 0.0f;
+    return 0xFF;
+  }
+  float pos = (camErr + 1.0f) * 0.5f * (NUM_SENSORS - 1);   // 0 = D1 (chap) .. 7 = D8 (o'ng)
+  int i0 = (int)floorf(pos);
+  if (i0 < 0) i0 = 0;
+  if (i0 > NUM_SENSORS - 2) i0 = NUM_SENSORS - 2;
+  uint8_t bits = (uint8_t)((1u << (NUM_SENSORS - 1 - i0)) | (1u << (NUM_SENSORS - 2 - i0)));
+  *countOut = 2;
+  *errOut = camErr;
+  return bits;
+}
+
 static uint8_t readLineSensor(float *errOut, int *countOut) {
+  if (camSource) return readCamera(errOut, countOut);
   uint8_t bits = 0;
   int activeCount = 0;
   long weightedSum = 0;
@@ -275,7 +316,7 @@ static void printTelemetry(uint8_t bits, float err, int cnt) {
   Serial.printf("SENS:%s CNT:%d ERR:%+.2f L:%d R:%d MODE:%s JN:%d",
                 binStr, cnt, err, appliedL, appliedR, mStr, junctionCount);
   if (gyroOk) Serial.printf(" YAW:%+.1f", yaw);
-  Serial.print("\n");
+  Serial.printf(" POL:%d SRC:%s\n", lineActiveHigh ? 1 : 0, camSource ? "CAM" : "IR");
 }
 
 // ======================= GIROSKOP (MPU-6050) =====================
@@ -424,6 +465,27 @@ static void handleLine(char *line) {
   while (*line == ' ' || *line == '\t') line++;
   if (*line == '\0') return;
 
+  if (line[0] == 'V' && line[1] == ',') {          // kamera: V,<err -1..1>,<holat 0/1/2> (javobsiz, ~15 Hz)
+    float e = 0.0f;
+    int st = 0;
+    if (sscanf(line + 2, "%f,%d", &e, &st) == 2) {
+      if (e > 1.0f) e = 1.0f;
+      if (e < -1.0f) e = -1.0f;
+      camPrevMs = camMs;
+      camErr = e;
+      camState = constrain(st, 0, 2);
+      camMs = millis();
+      camNew = true;
+    }
+    return;
+  }
+  if (strncmp(line, "SRC,", 4) == 0) {
+    camSource = (strcasecmp(line + 4, "CAM") == 0);
+    prefs.putBool("cam", camSource);
+    stopAll();
+    Serial.printf("OK:SRC=%s\n", camSource ? "CAM" : "IR");
+    return;
+  }
   if (strcmp(line, "PING") == 0) {
     Serial.println("PONG");
     return;
@@ -434,11 +496,16 @@ static void handleLine(char *line) {
     return;
   }
   if (strcmp(line, "GO") == 0 || strcmp(line, "LINE") == 0) {
+    if (camSource && (camMs == 0 || millis() - camMs >= CAM_TIMEOUT_MS)) {
+      Serial.println("ERR:NO_CAM");             // kamera ishlamasa yurmaymiz
+      return;
+    }
     resetPidState();
     lastErr = 0.0f;
     lastSeenMs = millis();
     speedScale = 1.0f;
     jSeen = 0;
+    allLineOn = false;
     jCooldownUntil = millis() + JNC_COOLDOWN_MS;   // bekatdan chiqishda o'z chizig'ini sanamaslik
     mode = MODE_LINE;
     Serial.println("OK:LINE");
@@ -494,8 +561,25 @@ static void handleLine(char *line) {
     Serial.printf("OK:MON=%d\n", monitorOn ? 1 : 0);
     return;
   }
+  if (strcmp(line, "POL,AUTO") == 0) {
+    // Chiziq ko'pi bilan 3 ta datchik ostida, qolganlari oq polda: ko'pchilik pol rangini beradi
+    int highs = 0;
+    for (int i = 0; i < NUM_SENSORS; i++) highs += (digitalRead(SENSOR_PINS[i]) == HIGH) ? 1 : 0;
+    if (highs <= 3 && highs >= 1) {
+      lineActiveHigh = true;           // pol LOW, chiziq HIGH
+    } else if (highs >= 5 && highs <= 7) {
+      lineActiveHigh = false;          // pol HIGH, chiziq LOW
+    } else {
+      Serial.printf("ERR:POL_AUTO HIGH=%d/8 - chiziqni D4/D5 ostiga qo'ying\n", highs);
+      return;
+    }
+    prefs.putBool("pol", lineActiveHigh);
+    Serial.printf("OK:POL=%d\n", lineActiveHigh ? 1 : 0);
+    return;
+  }
   if (strncmp(line, "POL,", 4) == 0) {
     lineActiveHigh = (atoi(line + 4) != 0);
+    prefs.putBool("pol", lineActiveHigh);
     Serial.printf("OK:POL=%d\n", lineActiveHigh ? 1 : 0);
     return;
   }
@@ -575,6 +659,19 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
     return;
   }
 
+  if (cnt >= 7) {
+    if (!allLineOn) {
+      allLineOn = true;
+      allLineT0 = now;
+    } else if (!junctionMode && now - allLineT0 > ALL_LINE_MAX_MS) {
+      stopAll();
+      Serial.println("ERR:ALL_LINE");
+      return;
+    }
+  } else {
+    allLineOn = false;
+  }
+
   if (cnt < 7) jSeen = 0;
   if (cnt >= 7 && junctionMode && (long)(now - jCooldownUntil) >= 0) {
     if (++jSeen >= JNC_DEBOUNCE) {
@@ -590,16 +687,28 @@ static void stepLineFollower(unsigned long now, float err, int cnt) {
       targetR = cruise * 0.75f;
     } else {
       float dt = (float)LOOP_MS / 1000.0f;
-      float rawD = hadLine ? ((err - prevErr) / dt) : 0.0f;
-      if (rawD > 12.0f) rawD = 12.0f;
-      if (rawD < -12.0f) rawD = -12.0f;
-      dFilt = 0.65f * dFilt + 0.35f * rawD;
+      if (!camSource) {
+        float rawD = hadLine ? ((err - prevErr) / dt) : 0.0f;
+        if (rawD > 12.0f) rawD = 12.0f;
+        if (rawD < -12.0f) rawD = -12.0f;
+        dFilt = 0.65f * dFilt + 0.35f * rawD;
+        prevErr = err;
+      } else if (camNew) {
+        // Kamera ~15 kadr/s: hosila faqat yangi kadrda, kadrlar orasidagi haqiqiy vaqt bilan.
+        // Aks holda har 66 ms da bitta 5 ms lik "sakrash" hosilani buzadi.
+        camNew = false;
+        float fdt = (camPrevMs != 0) ? (float)(camMs - camPrevMs) / 1000.0f : 0.0f;
+        float rawD = (hadLine && fdt > 0.01f && fdt < 0.3f) ? ((err - prevErr) / fdt) : 0.0f;
+        if (rawD > 12.0f) rawD = 12.0f;
+        if (rawD < -12.0f) rawD = -12.0f;
+        dFilt = 0.5f * dFilt + 0.5f * rawD;
+        prevErr = err;
+      }
 
       integ += err * dt;
       if (integ > 0.5f) integ = 0.5f;
       if (integ < -0.5f) integ = -0.5f;
 
-      prevErr = err;
       lastErr = err;
       hadLine = true;
       lastSeenMs = now;
@@ -670,10 +779,13 @@ void setup() {
 
   stopAll();
   Serial.begin(SERIAL_BAUD);
+  prefs.begin("line", false);
+  lineActiveHigh = prefs.getBool("pol", LINE_ACTIVE_HIGH != 0);
+  camSource = prefs.getBool("cam", LINE_SOURCE_CAM != 0);
   gyroSetup();
   lastLoopMs = millis();
   lastTelMs = millis();
-  Serial.println("READY:ESP32_LINE8");
+  Serial.printf("READY:ESP32_LINE8 POL:%d SRC:%s\n", lineActiveHigh ? 1 : 0, camSource ? "CAM" : "IR");
 }
 
 void loop() {
@@ -695,6 +807,11 @@ void loop() {
 
   if (mode == MODE_MANUAL && (now - manualCmdMs > MANUAL_WDT_MS)) {
     stopAll();
+  }
+  // Kamera uzildi yoki Pi dasturi to'xtadi: avtomatik rejimda darhol to'xtash
+  if (camSource && (mode == MODE_LINE || mode == MODE_JUNCTION) && (now - camMs >= CAM_TIMEOUT_MS)) {
+    stopAll();
+    Serial.println("ERR:CAM_LOST");
   }
 
   if (now - lastLoopMs >= LOOP_MS) {
