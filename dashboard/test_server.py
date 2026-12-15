@@ -142,6 +142,24 @@ class CommandTest(unittest.TestCase):
         self.p.configure({"guard_enabled": False})
         self.assertEqual(self.port.scale, 1.0)
 
+    def test_guard_works_in_junction_mode(self):
+        self.p.command("GO")
+        self.esp.mode = "JUNCTION"              # chorrahada burilish (missiya)
+        self.feed(3, front=0.6)
+        self.assertEqual(self.port.scale, 0.0)
+
+    def test_manual_forward_blocked_near_obstacle(self):
+        self.p.ok, self.p.status = True, frame(front=0.6)
+        self.assertIsNotNone(self.p.manual_block("M,140,140"))
+        self.assertIsNotNone(self.p.manual_block("M,140,49"))      # yoy bo'ylab oldinga
+        self.assertIsNone(self.p.manual_block("M,-140,-140"))      # orqaga - ruxsat
+        self.assertIsNone(self.p.manual_block("M,-119,119"))       # joyida burilish - ruxsat
+        self.p.status = frame()
+        self.assertIsNone(self.p.manual_block("M,140,140"))
+        self.p.status = frame(front=0.6)
+        self.p.configure({"guard_enabled": False})
+        self.assertIsNone(self.p.manual_block("M,140,140"))
+
     def test_go_without_kinect_is_allowed(self):
         self.feed(3, front=0.6)
         self.p.last_ok_t = 0
@@ -180,6 +198,19 @@ class DriveTest(unittest.TestCase):
         self.esp.set_drive("a", "M,140,140")
         time.sleep(0.25)
         self.assertEqual(self.port.log[-1][1], "STOP")
+
+    def test_held_forward_stops_when_obstacle_appears(self):
+        blocked = []
+        self.esp.drive_filter = lambda cmd: "to'siq" if blocked else None
+        self.esp.set_drive("a", "M,140,140")
+        time.sleep(0.25)
+        blocked.append(1)                        # tugma hali bosilgan, oldinda to'siq paydo bo'ldi
+        time.sleep(0.25)
+        self.assertEqual(self.port.log[-1][1], "M,0,0")
+        blocked.clear()                          # yo'l ochildi - shu tugma bilan davom etadi
+        self.esp.set_drive("a", "M,140,140")
+        time.sleep(0.25)
+        self.assertEqual(self.port.log[-1][1], "M,140,140")
 
 
 if __name__ == "__main__":

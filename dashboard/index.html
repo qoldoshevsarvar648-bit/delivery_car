@@ -198,7 +198,7 @@
   .row.between { justify-content: space-between; }
 
   input[type="range"] { accent-color: var(--accent); cursor: pointer; }
-  input[type="text"], input[type="number"] {
+  input[type="text"], input[type="number"], select {
     background: #0d141e;
     color: var(--text);
     border: 1px solid var(--border);
@@ -384,7 +384,7 @@
 
     <div class="card">
       <div class="row between">
-        <strong style="font-size:13px">Topilgan predmetlar (YOLOv8)</strong>
+        <strong style="font-size:13px">Topilgan predmetlar (YOLO)</strong>
         <span id="yoloInfo" style="font-size:11.5px;color:var(--muted)">kutilmoqda...</span>
       </div>
       <div id="objList" class="obj-list">
@@ -428,6 +428,24 @@
 
     <div class="card">
       <div class="row between">
+        <strong style="font-size:13px">Yetkazib berish (bekatlar)</strong>
+        <span id="misState" style="font-size:11.5px;color:var(--muted)">xarita yuklanmoqda...</span>
+      </div>
+      <div class="row">
+        <label class="fld">Robot turgan joy<select id="misStart" onchange="fillFacing()"></select></label>
+        <label class="fld">Qaragan tomoni<select id="misFacing"></select></label>
+        <label class="fld">Manzil<select id="misGoal"></select></label>
+      </div>
+      <div class="row">
+        <button class="btn green" style="flex:1" onclick="missionStart()">YUBOR</button>
+        <button class="btn red" style="flex:1" onclick="missionStop()">BEKOR QILISH</button>
+      </div>
+      <div id="misInfo" style="font-size:12px;color:var(--muted)">--</div>
+      <div id="misTags" style="font-size:11.5px;color:var(--muted)">AprilTag: --</div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
         <strong style="font-size:13px">8-Kanalli Chiziq Sensori (D1..D8)</strong>
         <div class="row">
           <button id="btnPol" class="btn" onclick="togglePol()">POL: 1</button>
@@ -458,11 +476,14 @@
         <button class="btn" data-dir="F">W &#9650;</button>
         <div></div>
         <button class="btn" data-dir="L">A &#9664;</button>
-        <button class="btn red" onclick="stopDrive()">STOP</button>
+        <button class="btn red" onclick="stopDrive(false); espCmd('STOP')">STOP</button>
         <button class="btn" data-dir="R">D &#9654;</button>
         <div></div>
         <button class="btn" data-dir="B">S &#9660;</button>
         <div></div>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);text-align:center;margin-top:6px">
+        Klaviatura: W A S D yoki strelkalar (W+A, W+D - yoy bo'ylab) &middot; + / - tezlik &middot; Space - to'xtash
       </div>
     </div>
 
@@ -708,22 +729,59 @@ async function saveConfig() {
   appendLog("Sozlamalar saqlandi");
 }
 
-function driveStep(dir) {
+// ---- Qo'lda haydash: tugmalar + klaviatura ----
+// Bosilgan yo'nalishlar to'plami: W+A = chapga burilib oldinga, S+D = o'ngga burilib orqaga va h.k.
+const held = new Set();
+let lastBlockMsg = "";
+
+function motorFor(dirs) {
   const s = Number(document.getElementById("spdSlider").value || 140);
   const t = Math.max(115, Math.round(s * 0.85));
-  if (dir === "F") espCmd(`M,${s},${s}`, driveId);
-  else if (dir === "B") espCmd(`M,${-s},${-s}`, driveId);
-  else if (dir === "L") espCmd(`M,${-t},${t}`, driveId);
-  else if (dir === "R") espCmd(`M,${t},${-t}`, driveId);
+  const fwd = (dirs.has("F") ? 1 : 0) - (dirs.has("B") ? 1 : 0);
+  const turn = (dirs.has("R") ? 1 : 0) - (dirs.has("L") ? 1 : 0);
+  if (fwd === 0 && turn === 0) return null;
+  if (fwd === 0) return [turn * t, -turn * t];              // joyida burilish
+  const v = fwd * s;
+  if (turn === 0) return [v, v];                            // to'g'ri
+  const inner = Math.round(v * 0.35);                       // yoy bo'ylab burilish
+  return turn > 0 ? [v, inner] : [inner, v];
+}
+
+async function driveStep() {
+  const m = motorFor(held);
+  if (!m) return;
+  try {
+    const res = await postJson("/api/esp/cmd", { cmd: `M,${m[0]},${m[1]}`, drive: driveId });
+    if (!res.ok && res.message !== lastBlockMsg) {
+      lastBlockMsg = res.message;
+      appendLog("Haydash: " + res.message);
+    } else if (res.ok) {
+      lastBlockMsg = "";
+    }
+  } catch (e) {
+    appendLog("Aloqa xatosi: " + e.message);
+  }
+}
+
+function refreshDrive() {
+  document.querySelectorAll("[data-dir]").forEach(b =>
+    b.classList.toggle("active", held.has(b.dataset.dir)));
+  if (held.size === 0) { stopDrive(true); return; }
+  if (!driveId) driveId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  activeDir = [...held].join("");
+  driveStep();
+  if (!driveTimer) driveTimer = setInterval(driveStep, 150);   // ESP watchdog 500 ms
 }
 
 function startDrive(dir) {
-  if (activeDir === dir) return;
-  stopDrive(false);
-  activeDir = dir;
-  driveId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  driveStep(dir);
-  driveTimer = setInterval(() => driveStep(dir), 150);
+  if (held.has(dir)) return;
+  held.add(dir);
+  refreshDrive();
+}
+
+function endDrive(dir) {
+  if (!held.delete(dir)) return;
+  refreshDrive();
 }
 
 function stopDrive(sendStop = true) {
@@ -731,31 +789,60 @@ function stopDrive(sendStop = true) {
     clearInterval(driveTimer);
     driveTimer = null;
   }
+  const wasActive = activeDir !== null;
+  held.clear();
   activeDir = null;
+  lastBlockMsg = "";
+  document.querySelectorAll("[data-dir]").forEach(b => b.classList.remove("active"));
   const id = driveId;
   driveId = null;
-  if (sendStop) espCmd("STOP", id);
+  if (sendStop && wasActive) espCmd("STOP", id);
 }
 
 document.querySelectorAll("[data-dir]").forEach(btn => {
   const d = btn.dataset.dir;
-  btn.addEventListener("pointerdown", e => { e.preventDefault(); startDrive(d); });
-  btn.addEventListener("pointerup", () => stopDrive(true));
-  btn.addEventListener("pointerleave", () => { if (activeDir === d) stopDrive(true); });
-  btn.addEventListener("pointercancel", () => { if (activeDir === d) stopDrive(true); });
+  btn.addEventListener("pointerdown", e => { e.preventDefault(); btn.setPointerCapture?.(e.pointerId); startDrive(d); });
+  btn.addEventListener("pointerup", () => endDrive(d));
+  btn.addEventListener("pointercancel", () => endDrive(d));
+  btn.addEventListener("lostpointercapture", () => endDrive(d));
 });
 
-const keyMap = { w: "F", ArrowUp: "F", s: "B", ArrowDown: "B", a: "L", ArrowLeft: "L", d: "R", ArrowRight: "R" };
+// e.code klaviatura tilidan qat'i nazar ishlaydi (lotin, kirill, ...)
+const keyMap = {
+  KeyW: "F", ArrowUp: "F", KeyS: "B", ArrowDown: "B",
+  KeyA: "L", ArrowLeft: "L", KeyD: "R", ArrowRight: "R",
+};
+
+function typingInField() {
+  const el = document.activeElement;
+  if (!el) return false;
+  if (el.isContentEditable || el.tagName === "TEXTAREA") return true;
+  if (el.tagName !== "INPUT") return false;
+  return !["range", "checkbox", "radio", "button", "submit"].includes((el.type || "").toLowerCase());
+}
+
 window.addEventListener("keydown", e => {
-  if (["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (typingInField() || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.code === "Space") { e.preventDefault(); emergencyStop(); return; }
-  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
-  if (dir && !e.repeat) { e.preventDefault(); startDrive(dir); }
+  if (e.key === "+" || e.key === "=" || e.key === "-") {
+    const sl = document.getElementById("spdSlider");
+    sl.value = Number(sl.value) + (e.key === "-" ? -10 : 10);
+    document.getElementById("spdVal").textContent = sl.value;
+    return;
+  }
+  const dir = keyMap[e.code];
+  if (!dir) return;
+  e.preventDefault();               // strelkalar sahifani/slayderni siljitmasin
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+  if (!e.repeat) startDrive(dir);
 });
 window.addEventListener("keyup", e => {
-  const dir = keyMap[e.key] || keyMap[e.key.toLowerCase()];
-  if (dir && activeDir === dir) stopDrive(true);
+  const dir = keyMap[e.code];
+  if (dir) endDrive(dir);
 });
+// Oyna fokusni yo'qotsa (Alt+Tab, boshqa vkladka) - keyup kelmaydi, darhol to'xtatamiz
+window.addEventListener("blur", () => stopDrive(true));
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopDrive(true); });
 
 async function pollState() {
   try {
@@ -856,9 +943,84 @@ async function pollState() {
     if (e.log && e.log.length) {
       document.getElementById("logBox").textContent = e.log.join("\n");
     }
+
+    updateMission(st.mission, k.markers || [], e);
   } catch (_) {}
 }
 
+// ---------------- Yetkazib berish (routes.json) ----------------
+let routeMap = null;
+const TURN_UZ = { L: "chapga", R: "o'ngga", S: "to'g'riga", B: "orqaga", STOP: "to'xtash" };
+const MIS_UZ = { idle: "kutishda", running: "yo'lda", done: "yetib keldi", failed: "to'xtatildi" };
+
+function nodeName(id) {
+  return routeMap && routeMap.nodes[id] ? routeMap.nodes[id].name : id;
+}
+
+function fillSelect(el, ids) {
+  const keep = el.value;
+  el.innerHTML = ids.map(id => `<option value="${id}">${nodeName(id)} (${id})</option>`).join("");
+  if (ids.includes(keep)) el.value = keep;
+}
+
+function fillFacing() {
+  if (!routeMap) return;
+  const s = document.getElementById("misStart").value;
+  const nb = routeMap.edges.filter(e => e[0] === s || e[1] === s).map(e => e[0] === s ? e[1] : e[0]);
+  fillSelect(document.getElementById("misFacing"), nb);
+}
+
+async function loadRoute() {
+  try {
+    const r = await (await fetch("/api/route")).json();
+    if (!r.ok) {
+      document.getElementById("misState").textContent = r.error || "xarita yo'q";
+      return;
+    }
+    routeMap = r.map;
+    const all = Object.keys(routeMap.nodes);
+    const stations = all.filter(id => routeMap.nodes[id].station);
+    fillSelect(document.getElementById("misStart"), all);
+    fillSelect(document.getElementById("misGoal"), stations.length ? stations : all);
+    fillFacing();
+    document.getElementById("misState").textContent = `${all.length} tugun, ${routeMap.edges.length} yo'l`;
+  } catch (_) {
+    setTimeout(loadRoute, 3000);
+  }
+}
+
+async function missionStart() {
+  const body = {
+    action: "start",
+    start: document.getElementById("misStart").value,
+    facing: document.getElementById("misFacing").value,
+    goal: document.getElementById("misGoal").value
+  };
+  const r = await postJson("/api/mission", body);
+  appendLog(r.ok ? "Missiya boshlandi" : "Missiya xatosi: " + r.error);
+}
+
+async function missionStop() {
+  await postJson("/api/mission", { action: "stop" });
+  appendLog("Missiya bekor qilindi");
+}
+
+function updateMission(m, markers, e) {
+  if (m) {
+    document.getElementById("misState").textContent = "Holat: " + (MIS_UZ[m.state] || m.state);
+    let info = m.message || "--";
+    if (m.state === "running" && m.next) {
+      info = `${nodeName(m.at)} → ${nodeName(m.next)} (u yerda: ${TURN_UZ[m.next_turn] || m.next_turn}) · ${info}`;
+    }
+    document.getElementById("misInfo").textContent = info;
+  }
+  const tags = markers.map(t => `#${t.id}${t.dist != null ? " " + Number(t.dist).toFixed(1) + " m" : ""}`);
+  const yaw = e && e.yaw != null ? ` · Giroskop: ${Number(e.yaw).toFixed(0)}°` : "";
+  document.getElementById("misTags").textContent =
+    "AprilTag: " + (tags.length ? tags.join(", ") : "ko'rinmayapti") + ` · Chorrahalar: ${e ? e.junctions || 0 : 0}` + yaw;
+}
+
+loadRoute();
 setInterval(pollState, 250);
 pollState();
 </script>

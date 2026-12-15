@@ -27,9 +27,15 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_PATH = os.path.join(HERE, "index.html")
+ROUTES_PATH = os.path.join(HERE, "routes.json")
+sys.path.insert(0, HERE)
+
+from route import RouteError, RouteMap   # noqa: E402
+from mission import Mission              # noqa: E402
 
 SENS_RE = re.compile(
     r"SENS:([01]{8})\s+CNT:(\d+)\s+ERR:([+-]?\d+(?:\.\d+)?)\s+L:(-?\d+)\s+R:(-?\d+)\s+MODE:(\w+)"
+    r"(?:\s+JN:(\d+))?(?:\s+YAW:([+-]?\d+(?:\.\d+)?))?"
 )
 
 
@@ -60,11 +66,15 @@ class EspBridge:
         self.speed_scale = 1.0
         self.last_rx = 0.0
         self.log = []
+        self.junctions = 0
+        self.yaw = None
+        self.listeners = []          # har bir qabul qilingan qator shu funksiyalarga uzatiladi
 
         # Qo'lda haydash: brauzer buyrug'i kechiksa ham ESP32 ga M,... bir tekis boradi
         self.drive_lock = threading.Lock()
         self.drive = None              # (id, "M,l,r", amal qilish muddati)
         self._ended_drives = deque(maxlen=16)
+        self.drive_filter = None       # cmd -> xabar bo'lsa, oldinga yurish taqiqlangan (LiDAR)
 
     def start(self):
         self.running = True
@@ -117,6 +127,11 @@ class EspBridge:
             self.drive = (drive_id, cmd, time.monotonic() + self.DRIVE_LEASE)
             return self.send(cmd) if first else (self.connected, "OK" if self.connected else "ESP32 ulanmagan")
 
+    def pause_drive(self):
+        """Joriy tugmani to'xtatadi, lekin id ni bekor qilmaydi: yo'l ochilsa davom etadi."""
+        with self.drive_lock:
+            self.drive = None
+
     def end_drive(self, drive_id=None):
         with self.drive_lock:
             if drive_id:
@@ -134,6 +149,8 @@ class EspBridge:
                 if time.monotonic() > self.drive[2]:
                     self.drive = None              # brauzer bilan aloqa uzildi
                     self.send("S")
+                elif self.drive_filter is not None and self.drive_filter(self.drive[1]):
+                    self.send("M,0,0")             # tugma bosilgan, lekin oldinda to'siq paydo bo'ldi
                 else:
                     self.send(self.drive[1])
 
@@ -168,8 +185,17 @@ class EspBridge:
                 self.left = int(m.group(4))
                 self.right = int(m.group(5))
                 self.mode = m.group(6)
+                if m.group(7) is not None:
+                    self.junctions = int(m.group(7))
+                if m.group(8) is not None:
+                    self.yaw = float(m.group(8))
                 self.last_rx = time.time()
             return
+        for fn in list(self.listeners):
+            try:
+                fn(line)
+            except Exception as e:          # noqa - tinglovchi xatosi ko'prikni to'xtatmasin
+                self._add_log("Tinglovchi xatosi: %s" % e)
         with self.lock:
             self.last_rx = time.time()
             if line.startswith("OK:POL="):
@@ -260,6 +286,8 @@ class EspBridge:
                 "mode": self.mode,
                 "pol": self.pol,
                 "speed_scale": self.speed_scale,
+                "junctions": self.junctions,
+                "yaw": self.yaw,
                 "age": round(time.time() - self.last_rx, 2) if self.last_rx else None,
                 "error": self.error,
                 "log": list(self.log[-15:]),
@@ -396,6 +424,7 @@ class KinectPoller:
         self._last_sent_t = 0.0
         self.auto_rgb = True
         self._last_rgb_req = 0.0
+        self.mission = None          # main() da o'rnatiladi
 
     def base_url(self):
         with self.lock:
@@ -424,6 +453,30 @@ class KinectPoller:
         self.running = False
         if self._thread:
             self._thread.join(2.0)
+
+    def manual_block(self, cmd):
+        """Qo'lda haydashda oldinga yurishni to'siq yaqin bo'lsa taqiqlaydi.
+        Orqaga yurish va joyida burilishga ruxsat (to'siqdan chiqib ketish uchun)."""
+        m = re.match(r"^[Mm][, ]\s*(-?\d+)\s*[, ]\s*(-?\d+)\s*$", cmd)
+        if not m:
+            return None
+        l, r = int(m.group(1)), int(m.group(2))
+        if l <= 0 or r <= 0:
+            return None
+        with self.lock:
+            if not self.guard_enabled or not self.ok:
+                return None
+            st = self.status or {}
+            stop_d = self.stop_dist
+        try:
+            front = float(st.get("front", 4.0))
+            cliff = float(st.get("cliff", 4.0))
+        except (TypeError, ValueError):
+            return None
+        if front < stop_d or cliff < (stop_d + 0.15):
+            return (f"Oldinda to'siq/chuqurlik ({min(front, cliff):.2f} m) - oldinga yurish "
+                    f"bloklandi. Orqaga (S) yoki burilish (A/D) mumkin.")
+        return None
 
     def command(self, cmd):
         """Foydalanuvchi buyrug'i. Tezlikka oid buyruqlar LiDAR himoyasi bilan birlashtiriladi,
@@ -459,7 +512,7 @@ class KinectPoller:
         """Yagona joy: foydalanuvchi tezligi va himoyadan eng kichigini ESP32 ga yuboradi."""
         with self._sync_lock:
             esp_snap = self.esp.snapshot()
-            if not esp_snap["connected"] or esp_snap["mode"] != "LINE":
+            if not esp_snap["connected"] or esp_snap["mode"] not in ("LINE", "JUNCTION"):
                 self._last_sent_scale = None
                 return
             scale = self._target_scale()
@@ -483,7 +536,7 @@ class KinectPoller:
             reason = "Himoya o'chirilgan"
         elif not esp_snap["connected"]:
             reason = "Kinect yoki ESP32 kutilmoqda"
-        elif esp_snap["mode"] != "LINE":
+        elif esp_snap["mode"] not in ("LINE", "JUNCTION"):
             reason = f"Kutishda ({esp_snap['mode']})"
         else:
             shown = self.guard.scale
@@ -515,6 +568,11 @@ class KinectPoller:
                     self.ok = False
                     self.error = str(e)
             self._update_guard(st)
+            if self.mission is not None and st:
+                try:
+                    self.mission.on_markers(st.get("markers", []))
+                except Exception:
+                    pass
             time.sleep(0.12)
 
     def snapshot(self):
@@ -542,6 +600,8 @@ class KinectPoller:
                     "speech": st.get("speech", {}),
                     "sensors": st.get("sensors", []),
                     "mode": st.get("mode"),
+                    "markers": st.get("markers", []),
+                    "markers_status": st.get("markers_status", {}),
                 },
                 "guard": {
                     "enabled": self.guard_enabled,
@@ -600,8 +660,15 @@ def make_handler(poller, esp):
             if u.path == "/api/state":
                 snap = poller.snapshot()
                 snap["esp"] = esp.snapshot()
+                snap["mission"] = poller.mission.snapshot() if poller.mission else None
                 snap["ts"] = time.time()
                 self._send_json(200, snap)
+                return
+
+            if u.path == "/api/route":
+                m = poller.mission
+                self._send_json(200, {"ok": m is not None, "map": m.map.as_dict() if m else None,
+                                      "error": None if m else "routes.json yuklanmagan"})
                 return
 
             if u.path == "/api/kinect/frame.jpg":
@@ -656,6 +723,12 @@ def make_handler(poller, esp):
 
             if u.path == "/api/esp/cmd":
                 cmd = str(data.get("cmd", "")).strip()
+                block = poller.manual_block(cmd)
+                if block:
+                    esp.pause_drive()
+                    esp.send("M,0,0")
+                    self._send_json(200, {"ok": False, "message": block, "cmd": cmd, "blocked": True})
+                    return
                 drive_id = str(data.get("drive") or "")
                 if drive_id and cmd.startswith("M,"):
                     ok, msg = esp.set_drive(drive_id, cmd)
@@ -679,6 +752,26 @@ def make_handler(poller, esp):
                     self._send_json(200, {"ok": True, "reply": body})
                 except Exception as e:
                     self._send_json(200, {"ok": False, "error": str(e)})
+                return
+
+            if u.path == "/api/mission":
+                m = poller.mission
+                if m is None:
+                    self._send_json(200, {"ok": False, "error": "routes.json yuklanmagan"})
+                    return
+                action = data.get("action")
+                try:
+                    if action == "start":
+                        snap = m.start(str(data.get("start", "")), str(data.get("facing", "")),
+                                       str(data.get("goal", "")))
+                    elif action == "stop":
+                        m.stop()
+                        snap = m.snapshot()
+                    else:
+                        raise RouteError("action: start yoki stop")
+                    self._send_json(200, {"ok": True, "mission": snap})
+                except RouteError as e:
+                    self._send_json(200, {"ok": False, "error": str(e), "mission": m.snapshot()})
                 return
 
             if u.path == "/api/config":
@@ -705,6 +798,7 @@ def parse_args():
     p.add_argument("--pi-port", type=int, default=8080)
     p.add_argument("--serial-port", default=os.environ.get("ESP_SERIAL_PORT", "" if is_win else "/dev/ttyUSB0"))
     p.add_argument("--baud", type=int, default=115200)
+    p.add_argument("--routes", default=ROUTES_PATH, help="bekatlar va chorrahalar xaritasi (JSON)")
     return p.parse_args()
 
 
@@ -712,6 +806,13 @@ def main():
     args = parse_args()
     esp = EspBridge(args.serial_port, args.baud)
     poller = KinectPoller(args.pi_host, args.pi_port, esp)
+    esp.drive_filter = poller.manual_block
+    try:
+        poller.mission = Mission(esp, RouteMap.load(args.routes), say_url=poller.base_url)
+        esp.listeners.append(poller.mission.on_esp_line)
+        print("Xarita yuklandi: %s (%d tugun)" % (args.routes, len(poller.mission.map.nodes)), flush=True)
+    except (OSError, ValueError, RouteError) as e:
+        print("Xarita yuklanmadi (%s): %s - missiya o'chiq" % (args.routes, e), flush=True)
     esp.start()
     poller.start()
 
