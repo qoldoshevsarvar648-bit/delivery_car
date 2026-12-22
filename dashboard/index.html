@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Kinect + ESP32 Robot Boshqaruv Paneli</title>
+<title>Yetkazib berish roboti - boshqaruv paneli</title>
 <style>
   :root {
     --bg: #0b1017;
@@ -279,41 +279,16 @@
   }
   details summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--accent); }
   .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; }
-  .obj-list, .sen-list { display: flex; flex-direction: column; gap: 6px; }
-  .obj-row, .sen-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    background: #0d141e;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 9px;
-    font-size: 12.5px;
-  }
-  .badge {
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: #1e293b;
-    color: #cbd5e1;
-  }
-  .badge.tirik { background: #7f1d1d; color: #fecaca; }
-  .badge.transport { background: #78350f; color: #fde68a; }
-  .badge.mebel { background: #0c4a6e; color: #bae6fd; }
-  .badge.predmet { background: #3b0764; color: #e9d5ff; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <span>Kinect + ESP32 Robot</span>
-    <small>LiDAR + RGB + 8-kanalli Line Follower</small>
+    <span>Yetkazib berish roboti</span>
+    <small>HP60C chuqurlik kamerasi + ESP32</small>
   </div>
   <div class="pills">
-    <span class="pill"><span id="dotKinect" class="dot"></span><span id="lblKinect">Kinect: ...</span></span>
-    <span class="pill"><span id="dotYolo" class="dot"></span><span id="lblYolo">YOLO: ...</span></span>
+    <span class="pill"><span id="dotDepth" class="dot"></span><span id="lblDepth">Kamera: ...</span></span>
     <span class="pill"><span id="dotEsp" class="dot"></span><span id="lblEsp">ESP32: ...</span></span>
     <span class="pill"><span id="dotMode" class="dot"></span><span id="lblMode">Rejim: STOP</span></span>
     <span class="pill"><span id="dotGuard" class="dot"></span><span id="lblGuard">Himoya: ...</span></span>
@@ -322,10 +297,10 @@
 </header>
 
 <main>
-  <!-- CHAP PANEL: KINECT -->
+  <!-- CHAP PANEL: HP60C KAMERA -->
   <section class="panel">
     <div class="section-title">
-      <span>Kinect Ko'rish (RGB + Chuqurlik LiDAR)</span>
+      <span>HP60C kamera (rangli + chuqurlik)</span>
       <div class="tabs">
         <button class="btn active" data-view="camera" onclick="setView('camera', this)">RGB Kamera</button>
         <button class="btn" data-view="depth" onclick="setView('depth', this)">Chuqurlik (LiDAR)</button>
@@ -338,15 +313,15 @@
     <div id="videoGrid" class="video-grid">
       <div id="camBox1" class="cam-box">
         <span id="camBadge1" class="cam-badge">RGB Kamera</span>
-        <img id="img1" alt="Kinect stream 1">
+        <img id="img1" alt="Kamera tasviri">
         <div class="cam-offline">
-          <strong>Kinect oqimi kutilmoqda</strong><br>
-          <span id="kinectOffMsg">Raspberry Pi bilan ulanish tekshirilmoqda...</span>
+          <strong>Kamera tasviri yo'q</strong><br>
+          <span id="depthOffMsg">Ulanish tekshirilmoqda...</span>
         </div>
       </div>
       <div id="camBox2" class="cam-box" style="display:none">
         <span class="cam-badge">Chuqurlik (LiDAR)</span>
-        <img id="img2" alt="Kinect stream 2">
+        <img id="img2" alt="Chuqurlik tasviri">
         <div class="cam-offline">Chuqurlik oqimi kutilmoqda...</div>
       </div>
     </div>
@@ -354,49 +329,24 @@
     <div class="hud-row">
       <div class="metric"><div class="k">Oldinda to'siq</div><div id="mFront" class="v">--</div></div>
       <div class="metric"><div class="k">Chuqurlik / Zina</div><div id="mCliff" class="v">--</div></div>
-      <div class="metric"><div class="k">Pitch / Roll</div><div id="mImu" class="v">--</div></div>
       <div class="metric"><div class="k">Kamera burchagi</div><div id="mTilt" class="v">--</div></div>
-      <div class="metric"><div class="k">Kinect FPS</div><div id="mFps" class="v">--</div></div>
+      <div class="metric"><div class="k">Kamera balandligi</div><div id="mHeight" class="v">--</div></div>
+      <div class="metric"><div class="k">Tahlil FPS</div><div id="mFps" class="v">--</div></div>
     </div>
 
     <div class="card">
       <div class="row between">
-        <strong style="font-size:13px">Kinect Kamera Boshqaruvi</strong>
-        <div class="row">
-          <button class="btn" onclick="kinectCmd({video:'rgb'})">RGB</button>
-          <button class="btn" onclick="kinectCmd({video:'ir'})">IR</button>
-          <button class="btn" onclick="kinectCmd({video:'off'})">Video o'chiq</button>
-          <button id="btnYolo" class="btn" onclick="kinectCmd({yolo:'toggle'})">YOLO: ?</button>
-          <button id="btnAutoTilt" class="btn" onclick="kinectCmd({auto_tilt:'toggle'})">Avto-tilt: ?</button>
-        </div>
+        <strong style="font-size:13px">Kamera o'rnatilishi</strong>
+        <span id="mountMsg" style="font-size:11.5px;color:var(--muted)"></span>
       </div>
-      <div class="row">
-        <span style="font-size:12px;color:var(--muted);min-width:92px">Tilt (<span id="tiltVal">0</span>°):</span>
-        <input id="tiltSlider" type="range" min="-27" max="27" value="0" style="flex:1"
-               oninput="document.getElementById('tiltVal').textContent=this.value"
-               onchange="kinectCmd({tilt:this.value})">
-        <button class="btn" onclick="setTiltPreset(-27)">-27°</button>
-        <button class="btn" onclick="setTiltPreset(-15)">-15°</button>
-        <button class="btn" onclick="setTiltPreset(0)">0°</button>
-        <button class="btn" onclick="setTiltPreset(15)">+15°</button>
+      <div class="row" style="align-items:flex-end">
+        <label class="fld">Poldan balandligi (sm)<input id="mntHeight" type="number" min="3" max="200" step="0.5"></label>
+        <label class="fld">Burchak (°, pastga −)<input id="mntPitch" type="number" min="-60" max="45" step="0.5"></label>
+        <label class="fld">Yonga og'ish (°)<input id="mntRoll" type="number" min="-30" max="30" step="0.5"></label>
+        <button class="btn" onclick="saveMount()">Saqlash</button>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="row between">
-        <strong style="font-size:13px">Topilgan predmetlar (YOLO)</strong>
-        <span id="yoloInfo" style="font-size:11.5px;color:var(--muted)">kutilmoqda...</span>
-      </div>
-      <div id="objList" class="obj-list">
-        <div style="font-size:12px;color:var(--muted)">Hozircha predmet topilmadi</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <details>
-        <summary>Kinect Sensorlar Holati</summary>
-        <div id="senList" class="sen-list" style="margin-top:8px"></div>
-      </details>
+      <button class="btn active" onclick="levelCamera(this)">POLDAN AVTOMATIK O'LCHASH</button>
+      <div style="font-size:11.5px;color:var(--muted)">Robotni tekis polga qo'ying, oldida 1-2 m bo'sh joy bo'lsin, keyin tugmani bosing. Kamera joyi yoki burchagi o'zgarsa, qayta o'lchang: noto'g'ri burchakda pol to'siq bo'lib ko'rinadi. "Chuqurlik" ko'rinishida pol yashil bo'lishi kerak.</div>
     </div>
   </section>
 
@@ -420,7 +370,7 @@
       <div class="row between" style="border-top:1px solid var(--border);padding-top:8px">
         <label class="switch">
           <input id="chkGuard" type="checkbox" checked onchange="saveGuard()">
-          <span>Kinect LiDAR Avto-Himoya</span>
+          <span>LiDAR avto-himoya</span>
         </label>
         <span id="guardText" style="font-size:12px;color:var(--muted)">Tayyor</span>
       </div>
@@ -442,6 +392,41 @@
       </div>
       <div id="misInfo" style="font-size:12px;color:var(--muted)">--</div>
       <div id="misTags" style="font-size:11.5px;color:var(--muted)">AprilTag: --</div>
+    </div>
+
+    <div class="card">
+      <div class="row between">
+        <strong style="font-size:13px">Motor kalibrovkasi (vaqt → masofa)</strong>
+        <span id="calState" style="font-size:11.5px;color:var(--muted)">--</span>
+      </div>
+      <div class="row">
+        <label class="fld">Yo'nalish
+          <select id="calDir" onchange="calDirChanged()">
+            <option value="oldinga">Oldinga</option>
+            <option value="orqaga">Orqaga</option>
+            <option value="chapga">Joyida chapga</option>
+            <option value="o'ngga">Joyida o'ngga</option>
+          </select></label>
+        <label class="fld">Chap PWM<input id="calL" type="number" min="0" max="255" value="120"></label>
+        <label class="fld">O'ng PWM<input id="calR" type="number" min="0" max="255" value="120"></label>
+        <label class="fld">Vaqt (s)<input id="calSec" type="number" min="0.1" max="15" step="0.1" value="2"></label>
+      </div>
+      <div class="row">
+        <button class="btn green" style="flex:1" onclick="calRun()">YURGIZ</button>
+        <button class="btn red" style="flex:1" onclick="calPost({action:'abort'})">TO'XTAT</button>
+      </div>
+      <div class="row" style="align-items:flex-end">
+        <label class="fld"><span>O'lchangan natija (<span id="calUnit">sm</span>)</span><input id="calMeas" type="number" step="0.1" placeholder="masalan 84.5"></label>
+        <button class="btn" onclick="calRecord()">SAQLASH</button>
+      </div>
+      <div id="calFits" style="font-size:12px"></div>
+      <div class="row" style="align-items:flex-end">
+        <label class="fld" style="flex:2">Kalibrovka<select id="calKey" onchange="calKeyChanged()"></select></label>
+        <label class="fld"><span>Qiymat (<span id="calGoUnit">sm</span>)</span><input id="calGoVal" type="number" step="1" value="50"></label>
+        <button class="btn green" onclick="calGo()">BAJAR</button>
+      </div>
+      <div id="calRuns" style="font-size:11.5px;color:var(--muted)"></div>
+      <div style="font-size:11.5px;color:var(--muted)">Robotni yerga qo'ying, YURGIZ bosing, to'xtagach lenta bilan o'lchab SAQLASH bosing. Aniqroq bo'lishi uchun bir xil PWM bilan 2 xil vaqtda (masalan 1 s va 3 s) yurgizing - tezlanish yo'qotishi ham hisoblanadi. STOP / SPACE har doim to'xtatadi.</div>
     </div>
 
     <div class="card">
@@ -516,7 +501,7 @@
     <div class="card">
       <div class="row between">
         <strong style="font-size:13px">O'zbekcha Gapirish (Pi Audio)</strong>
-        <button id="btnSpeech" class="btn" onclick="kinectCmd({speech:'toggle'})">Ovoz: ?</button>
+        <button id="btnSpeech" class="btn" onclick="speechCmd({enabled: !speechOn})">Ovoz: ?</button>
       </div>
       <div class="row">
         <input id="sayInput" type="text" placeholder="Robot aytishi uchun matn..." style="flex:1"
@@ -524,10 +509,10 @@
         <button class="btn active" onclick="sendSay()">Gapir</button>
       </div>
       <div class="row">
-        <button class="btn" onclick="kinectCmd({say:'Salom!'})">Salom!</button>
-        <button class="btn" onclick="kinectCmd({say:'Yo\'l bering, iltimos'})">Yo'l bering</button>
-        <button class="btn" onclick="kinectCmd({say:'To\'xtadim'})">To'xtadim</button>
-        <button class="btn" onclick="kinectCmd({say:'Yo\'lga chiqdim'})">Yo'lga chiqdim</button>
+        <button class="btn" onclick="speechCmd({say:'Salom!'})">Salom!</button>
+        <button class="btn" onclick="speechCmd({say:'Yo\'l bering, iltimos'})">Yo'l bering</button>
+        <button class="btn" onclick="speechCmd({say:'To\'xtadim'})">To'xtadim</button>
+        <button class="btn" onclick="speechCmd({say:'Yo\'lga chiqdim'})">Yo'lga chiqdim</button>
       </div>
     </div>
 
@@ -536,12 +521,6 @@
         <summary>Ulanish, LiDAR Himoya va PID Sozlamalari</summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
           <div class="row">
-            <label class="fld">Raspberry Pi IP
-              <input id="cfgPiHost" type="text" placeholder="192.168.x.x yoki 100.x.y.z">
-            </label>
-            <label class="fld" style="max-width:95px">Pi Port
-              <input id="cfgPiPort" type="number" value="8080">
-            </label>
             <label class="fld">ESP32 Serial Port
               <input id="cfgSerial" type="text" placeholder="COM9 yoki /dev/ttyUSB0">
             </label>
@@ -586,8 +565,9 @@ for (let i = 1; i <= 8; i++) {
 }
 
 let currentView = "camera";
-let lastKinectOk = null;
-let lastKinectVideo = null;
+let lastDepthOk = null;
+let mountInit = false;
+let speechOn = false;
 let reconnectTimer = null;
 let currentPol = 1;
 let cfgInitialized = false;
@@ -620,28 +600,52 @@ async function espCmd(cmd, drive) {
   }
 }
 
-async function kinectCmd(obj) {
+async function speechCmd(obj) {
   try {
-    const res = await postJson("/api/kinect/cmd", obj);
-    if (!res.ok) appendLog("Kinect xato: " + (res.error || "ulanmagan"));
+    const res = await postJson("/api/speech", obj);
+    if (!res.ok) appendLog("Ovoz: " + (res.error || "xato"));
   } catch (e) {
-    appendLog("Kinect aloqa xatosi: " + e.message);
+    appendLog("Ovoz aloqa xatosi: " + e.message);
   }
 }
 
-function setTiltPreset(deg) {
-  document.getElementById("tiltSlider").value = deg;
-  document.getElementById("tiltVal").textContent = deg;
-  kinectCmd({ tilt: deg });
+function fillMount(d) {
+  document.getElementById("mntHeight").value = (d.height * 100).toFixed(1);
+  document.getElementById("mntPitch").value = d.pitch.toFixed(1);
+  document.getElementById("mntRoll").value = d.roll.toFixed(1);
+}
+
+async function mountPost(body) {
+  const msg = document.getElementById("mountMsg");
+  try {
+    const r = await postJson("/api/depth", body);
+    msg.textContent = r.ok ? "Saqlandi" : r.error;
+    msg.style.color = r.ok ? "var(--green)" : "var(--red)";
+    if (r.ok) fillMount(r.depth);
+  } catch (e) {
+    msg.textContent = "Aloqa xatosi: " + e.message;
+    msg.style.color = "var(--red)";
+  }
+}
+
+function saveMount() {
+  mountPost({
+    height: Number(document.getElementById("mntHeight").value) / 100,
+    pitch: Number(document.getElementById("mntPitch").value),
+    roll: Number(document.getElementById("mntRoll").value),
+  });
+}
+
+async function levelCamera(btn) {
+  btn.disabled = true;
+  await mountPost({ action: "level" });
+  btn.disabled = false;
 }
 
 function setView(view, btn) {
   currentView = view;
   document.querySelectorAll("[data-view]").forEach(b => b.classList.remove("active"));
   if (btn) btn.classList.add("active");
-  if ((view === "camera" || view === "split") && lastKinectVideo === "off") {
-    kinectCmd({ video: "rgb" });
-  }
   refreshStreams(true);
 }
 
@@ -657,7 +661,7 @@ function refreshStreams(force) {
   grid.classList.toggle("split", split);
   box2.style.display = split ? "flex" : "none";
 
-  if (!lastKinectOk) {
+  if (!lastDepthOk) {
     box1.classList.remove("live");
     box2.classList.remove("live");
     img1.removeAttribute("src");
@@ -668,12 +672,12 @@ function refreshStreams(force) {
   const v1 = split ? "camera" : currentView;
   badge1.textContent = v1 === "camera" ? "RGB Kamera" : (v1 === "depth" ? "Chuqurlik (LiDAR)" : "2D Xarita");
   if (force || !img1.getAttribute("src")) {
-    img1.src = "/api/kinect/stream?v=" + v1 + "&t=" + Date.now();
+    img1.src = "/api/depth/stream?v=" + v1 + "&t=" + Date.now();
     box1.classList.add("live");
   }
   if (split) {
     if (force || !img2.getAttribute("src")) {
-      img2.src = "/api/kinect/stream?v=depth&t=" + Date.now();
+      img2.src = "/api/depth/stream?v=depth&t=" + Date.now();
       box2.classList.add("live");
     }
   } else {
@@ -683,10 +687,10 @@ function refreshStreams(force) {
 }
 
 function scheduleReconnect() {
-  if (!lastKinectOk || reconnectTimer) return;
+  if (!lastDepthOk || reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (lastKinectOk) refreshStreams(true);
+    if (lastDepthOk) refreshStreams(true);
   }, 1500);
 }
 
@@ -706,7 +710,6 @@ img2El.onerror = () => {
 function emergencyStop() {
   stopDrive(false);
   espCmd("STOP");
-  kinectCmd({ estop: 1 });
   appendLog("FAVQULODDA TO'XTASH!");
 }
 
@@ -719,7 +722,7 @@ function sendSay() {
   const inp = document.getElementById("sayInput");
   const txt = inp.value.trim();
   if (!txt) return;
-  kinectCmd({ say: txt });
+  speechCmd({ say: txt });
   inp.value = "";
 }
 
@@ -744,8 +747,6 @@ async function saveGuard() {
 
 async function saveConfig() {
   const payload = {
-    pi_host: document.getElementById("cfgPiHost").value.trim(),
-    pi_port: Number(document.getElementById("cfgPiPort").value || 8080),
     serial_port: document.getElementById("cfgSerial").value.trim(),
     guard_enabled: document.getElementById("chkGuard").checked,
     stop_dist: Number(document.getElementById("cfgStopDist").value || 0.85),
@@ -871,6 +872,88 @@ window.addEventListener("keyup", e => {
 window.addEventListener("blur", () => stopDrive(true));
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopDrive(true); });
 
+// ---------------- Motor kalibrovkasi ----------------
+const CAL_SIGNS = {"oldinga": [1, 1], "orqaga": [-1, -1], "chapga": [-1, 1], "o'ngga": [1, -1]};
+let calFitsCache = [];
+let calKeySel = null;
+let calMsgUntil = 0;
+function calEsc(s) { return String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c])); }
+function calDirChanged() {
+  const d = document.getElementById("calDir").value;
+  document.getElementById("calUnit").textContent = (d === "chapga" || d === "o'ngga") ? "gradus" : "sm";
+}
+async function calPost(body) {
+  try {
+    const r = await fetch("/api/calib", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json();
+    const st = document.getElementById("calState");
+    if (!j.ok) { st.textContent = j.error || "xato"; st.style.color = "var(--red)"; calMsgUntil = Date.now() + 5000; }
+    if (j.calib) renderCalib(j.calib);
+    return j;
+  } catch (err) {
+    document.getElementById("calState").textContent = String(err);
+    return {ok: false};
+  }
+}
+function calRun() {
+  const s = CAL_SIGNS[document.getElementById("calDir").value];
+  const l = Math.abs(parseInt(document.getElementById("calL").value, 10) || 0);
+  const r = Math.abs(parseInt(document.getElementById("calR").value, 10) || 0);
+  const sec = parseFloat(document.getElementById("calSec").value);
+  calPost({action: "run", left: s[0] * l, right: s[1] * r, seconds: sec});
+}
+function calRecord() {
+  const v = parseFloat(document.getElementById("calMeas").value);
+  if (!isFinite(v) || v <= 0) { document.getElementById("calState").textContent = "O'lchangan qiymatni kiriting"; calMsgUntil = Date.now() + 4000; return; }
+  calPost({action: "record", measured: v}).then(j => { if (j.ok) document.getElementById("calMeas").value = ""; });
+}
+function calKeyChanged() {
+  calKeySel = document.getElementById("calKey").value;
+  const f = calFitsCache.find(x => x.key === calKeySel);
+  document.getElementById("calGoUnit").textContent = f ? f.unit : "sm";
+}
+function calGo() {
+  const key = document.getElementById("calKey").value;
+  if (!key) { document.getElementById("calState").textContent = "Avval kalibrovka qiling"; calMsgUntil = Date.now() + 4000; return; }
+  calPost({action: "go", key: key, value: parseFloat(document.getElementById("calGoVal").value)});
+}
+function calDelete(id) { calPost({action: "delete", id: id}); }
+function renderCalib(c) {
+  const keepMsg = Date.now() < calMsgUntil;
+  if (!c) return;
+  const st = document.getElementById("calState");
+  if (c.active) {
+    const t = c.active.target ? ` → ${c.active.target.value} ${c.active.target.unit}` : "";
+    st.textContent = `Yuryapti: ${c.active.dir}${t} (${Math.min(c.active.elapsed, c.active.planned).toFixed(1)} / ${c.active.planned.toFixed(1)} s)`;
+    st.style.color = "var(--amber)";
+  } else if (!keepMsg) {
+    st.textContent = c.error || "Tayyor";
+    st.style.color = c.error ? "var(--red)" : "var(--muted)";
+  }
+  calFitsCache = c.fits || [];
+  const fitsBox = document.getElementById("calFits");
+  fitsBox.innerHTML = calFitsCache.length ? calFitsCache.map(f =>
+    `<div><strong>${calEsc(f.label)}</strong> L=${f.left} R=${f.right}: <strong>${f.speed.toFixed(1)} ${f.unit}/s</strong>` +
+    (f.n > 1 ? `, yo'qotish ${f.offset >= 0 ? "+" : ""}${f.offset.toFixed(1)} ${f.unit}` : "") + ` <span style="color:var(--muted)">(${f.n} ta o'lchov)</span></div>`).join("")
+    : '<div style="color:var(--muted)">Hali o\'lchov yo\'q</div>';
+  const sel = document.getElementById("calKey");
+  const opts = calFitsCache.map(f => `<option value="${calEsc(f.key)}">${calEsc(f.label)} · L=${f.left} R=${f.right}</option>`).join("");
+  if (sel.dataset.opts !== opts) {
+    sel.innerHTML = opts;
+    sel.dataset.opts = opts;
+    if (calKeySel && calFitsCache.some(f => f.key === calKeySel)) sel.value = calKeySel;
+    calKeyChanged();
+  }
+  const unitOf = d => (d === "chapga" || d === "o'ngga") ? "°" : " sm";
+  document.getElementById("calRuns").innerHTML = (c.runs || []).slice(0, 6).map(r => {
+    const meas = r.measured != null ? `<strong>${r.measured}${unitOf(r.dir)}</strong>` : "o'lchanmagan";
+    const tgt = r.target ? ` (maqsad ${r.target.value}${unitOf(r.dir)})` : "";
+    const warn = r.blocked ? ' <span style="color:var(--red)">to\'siq - hisobga olinmaydi</span>' : "";
+    return `<div>#${r.id} ${calEsc(r.dir)} L=${r.left} R=${r.right} · ${(r.seconds || 0).toFixed(2)} s → ${meas}${tgt}${warn}` +
+      ` <a href="#" onclick="calDelete(${r.id});return false" style="color:var(--muted)">o'chir</a></div>`;
+  }).join("");
+}
+
 let lcFlip = false;
 let lcInit = false;
 let lcImgBusy = false;
@@ -921,9 +1004,10 @@ async function pollState() {
   try {
     const r = await fetch("/api/state");
     const st = await r.json();
-    const k = st.kinect;
+    const k = st.depth;
     const e = st.esp;
     renderLineCam(st.line_cam, e && e.src);
+    renderCalib(st.calib);
     document.getElementById("sensTitle").textContent = (e && e.src === "CAM")
       ? "Chiziq holati (kameradan, D1..D8 ko'rinishida)" : "8-Kanalli Chiziq Sensori (D1..D8)";
     const g = st.guard;
@@ -931,67 +1015,31 @@ async function pollState() {
 
     if (!cfgInitialized) {
       cfgInitialized = true;
-      document.getElementById("cfgPiHost").value = c.pi_host || "";
-      document.getElementById("cfgPiPort").value = c.pi_port || 8080;
       document.getElementById("cfgSerial").value = c.serial_port || "";
       document.getElementById("cfgStopDist").value = c.stop_dist;
       document.getElementById("cfgSlowDist").value = c.slow_dist;
       document.getElementById("chkGuard").checked = !!c.guard_enabled;
     }
 
-    const kChanged = (lastKinectOk !== k.ok) || (lastKinectVideo !== k.video && k.video === "rgb");
-    lastKinectOk = k.ok;
-    lastKinectVideo = k.video;
+    const kChanged = lastDepthOk !== k.ok;
+    lastDepthOk = k.ok;
     if (kChanged) refreshStreams(true);
 
-    document.getElementById("dotKinect").className = "dot " + (k.ok ? "ok" : "bad");
-    document.getElementById("lblKinect").textContent = k.ok ? "Kinect: Ulangan" : "Kinect: Ulanmagan";
-    document.getElementById("kinectOffMsg").textContent = `${k.pi_host}:${k.pi_port} — ${k.error || "ulanmagan"}`;
+    document.getElementById("dotDepth").className = "dot " + (k.ok ? "ok" : "bad");
+    document.getElementById("lblDepth").textContent = k.ok ? "Kamera: Ulangan" : "Kamera: Ulanmagan";
+    document.getElementById("depthOffMsg").textContent = k.error || "";
+    if (!mountInit && k.height != null) { mountInit = true; fillMount(k); }
 
-    document.getElementById("mFront").textContent = k.front != null ? k.front.toFixed(2) + " m" : "--";
-    document.getElementById("mCliff").textContent = k.cliff != null ? k.cliff.toFixed(2) + " m" : "--";
-    document.getElementById("mImu").textContent = k.pitch != null ? `${Math.round(k.pitch)}° / ${Math.round(k.roll || 0)}°` : "--";
-    document.getElementById("mTilt").textContent = k.tilt != null ? k.tilt + "°" : "--";
+    document.getElementById("mFront").textContent = k.ok ? k.front.toFixed(2) + " m" : "--";
+    document.getElementById("mCliff").textContent = k.ok ? k.cliff.toFixed(2) + " m" : "--";
+    document.getElementById("mTilt").textContent = k.pitch != null ? `${k.pitch.toFixed(1)}° / ${k.roll.toFixed(1)}°` : "--";
+    document.getElementById("mHeight").textContent = k.height != null ? (k.height * 100).toFixed(1) + " sm" : "--";
     document.getElementById("mFps").textContent = k.fps != null ? k.fps.toFixed(1) : "--";
-    if (k.auto_tilt != null) {
-      const btn = document.getElementById("btnAutoTilt");
-      btn.textContent = "Avto-tilt: " + (k.auto_tilt ? "Yoqiq" : "O'chiq");
-      btn.classList.toggle("active", !!k.auto_tilt);
-    }
-
-    const y = k.yolo || {};
-    const yOn = !!y.enabled;
-    const yState = y.state || (yOn ? "ishlayapti" : "o'chiq");
-    document.getElementById("dotYolo").className = "dot " + (yOn ? (yState.includes("javob") ? "warn" : "ok") : "");
-    document.getElementById("lblYolo").textContent = "YOLO: " + (yOn ? `${(y.fps || 0).toFixed(1)} FPS` : "O'chiq");
-    const btnY = document.getElementById("btnYolo");
-    btnY.textContent = "YOLO: " + (yOn ? "Yoqiq" : "O'chiq");
-    btnY.classList.toggle("active", yOn);
-    document.getElementById("yoloInfo").textContent = yOn ? `${y.where || "Pi"} · ${yState} (${Math.round(y.ms || 0)} ms)` : "o'chiq";
-
-    const objs = k.objects || [];
-    const objBox = document.getElementById("objList");
-    if (!objs.length) {
-      objBox.innerHTML = '<div style="font-size:12px;color:var(--muted)">Hozircha predmet topilmadi</div>';
-    } else {
-      objBox.innerHTML = objs.slice(0, 6).map(o => {
-        const d = o.dist != null ? `${Number(o.dist).toFixed(2)} m` : "--";
-        const side = o.x == null ? "" : (o.x < -0.18 ? "chap" : (o.x > 0.18 ? "o'ng" : "oldinda"));
-        const grp = o.group || "predmet";
-        return `<div class="obj-row"><span><strong>${o.uz || o.name}</strong> <span class="badge ${grp}">${grp}</span></span><span>${side ? side + " · " : ""}<strong>${d}</strong> (${Math.round((o.conf || 0) * 100)}%)</span></div>`;
-      }).join("");
-    }
-
-    const sp = k.speech || {};
+    const sp = st.speech || {};
+    speechOn = !!sp.enabled;
     const btnSp = document.getElementById("btnSpeech");
     btnSp.textContent = "Ovoz: " + (sp.enabled ? "Yoqiq" : "O'chiq");
     btnSp.classList.toggle("active", !!sp.enabled);
-
-    const sens = k.sensors || [];
-    const senBox = document.getElementById("senList");
-    if (sens.length) {
-      senBox.innerHTML = sens.map(s => `<div class="sen-row"><span><span class="dot ${s.ok ? "ok" : "bad"}" style="display:inline-block;margin-right:6px"></span>${s.name}</span><span style="color:var(--muted);font-size:11.5px">${s.value}</span></div>`).join("");
-    }
 
     document.getElementById("dotEsp").className = "dot " + (e.connected ? "ok" : "bad");
     document.getElementById("lblEsp").textContent = e.connected ? "ESP32: Ulangan" : "ESP32: Ulanmagan";

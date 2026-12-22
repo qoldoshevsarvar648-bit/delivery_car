@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""LiDAR himoyasi va yurish buyruqlari testlari (Kinect ham, ESP32 ham shart emas).
+"""LiDAR himoyasi va yurish buyruqlari testlari (kamera ham, ESP32 ham shart emas).
 Ishga tushirish:  python test_server.py"""
 import os
 import random
@@ -9,15 +9,15 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from server import EspBridge, KinectPoller, LidarGuard   # noqa: E402
+from server import EspBridge, LidarGuard, SafetyLoop   # noqa: E402
 from mission import Mission                            # noqa: E402
 from route import RouteMap                             # noqa: E402
 
 DT = 0.12
 
 
-def frame(front=4.0, blind=0.4, cliff=4.0, objects=()):
-    return {"front": front, "blind": blind, "cliff": cliff, "objects": list(objects)}
+def frame(front=4.0, blind=0.4, cliff=4.0):
+    return {"front": front, "blind": blind, "cliff": cliff}
 
 
 class GuardTest(unittest.TestCase):
@@ -56,11 +56,6 @@ class GuardTest(unittest.TestCase):
         # Kamera 10 daraja tepaga qarasa ochiq yo'lda ham ko'r zona ~66%
         s = self.run_guard([frame(0.84)] * 5 + [frame(4.0, blind=0.66)] * 12)
         self.assertEqual((s[4], s[-1]), (0.0, 1.0))
-
-    def test_yolo_flicker_does_not_oscillate(self):
-        man = {"group": "tirik", "uz": "odam", "fwd": 1.0, "x": 0.0}
-        s = self.run_guard([frame(objects=[man] if i % 3 else []) for i in range(60)])
-        self.assertLessEqual(self.flips(s), 1)
 
     def test_large_slow_dist_still_releases(self):
         g = LidarGuard()
@@ -109,7 +104,7 @@ class CommandTest(unittest.TestCase):
         self.esp = EspBridge("", 115200)
         self.port = self.esp.ser = FakePort(self.esp)
         self.esp.connected = True
-        self.p = KinectPoller("x", 1, self.esp)
+        self.p = SafetyLoop(None, self.esp)
         self.p.last_ok_t = time.time()
 
     def feed(self, n, **kw):
@@ -144,10 +139,30 @@ class CommandTest(unittest.TestCase):
         self.p.configure({"guard_enabled": False})
         self.assertEqual(self.port.scale, 1.0)
 
-    def test_go_without_kinect_is_allowed(self):
+    def test_go_without_camera_is_allowed(self):
         self.feed(3, front=0.6)
         self.p.last_ok_t = 0
         self.p.command("GO")
+        self.assertEqual(self.port.scale, 1.0)
+
+
+    def test_camera_lost_while_driving_stops_until_confirmed(self):
+        self.p.command("GO")
+        self.feed(3)
+        self.assertEqual(self.port.scale, 1.0)
+        self.p._update_guard(None)               # USB uzildi
+        self.assertEqual(self.port.scale, 0.0)
+        self.assertIsNotNone(self.p.manual_block("M,140,140"))
+        self.assertIsNone(self.p.manual_block("M,-140,-140"))
+        self.p.command("GO")                     # GO ham chetlab o'tolmaydi
+        self.assertEqual(self.port.scale, 0.0)
+        self.feed(1)                             # bitta kadr yetarli emas
+        self.assertEqual(self.port.scale, 0.0)
+        time.sleep(LidarGuard.RELEASE_S + 0.05)
+        self.feed(1)
+        self.assertEqual(self.port.scale, 1.0)
+        self.p._update_guard(None)
+        self.p.configure({"guard_enabled": False})   # foydalanuvchi himoyani ataylab o'chirsa
         self.assertEqual(self.port.scale, 1.0)
 
 
@@ -219,6 +234,15 @@ class LineSensorTest(unittest.TestCase):
         self.esp._parse_line("ERR:ALL_LINE")
         self.assertEqual(self.esp.mode, "STOP")
         self.assertTrue(any("POL teskari" in x for x in self.esp.log))
+
+    def test_renamed_usb_port_is_found(self):
+        from unittest import mock
+        for found, want in ((["/dev/ttyUSB1"], "/dev/ttyUSB1"), ([], "/dev/ttyUSB0"),
+                            (["/dev/ttyUSB1", "/dev/ttyUSB2"], "/dev/ttyUSB0")):
+            with mock.patch("server.os.path.exists", return_value=False), \
+                    mock.patch("server.glob.glob", side_effect=[found, []]):
+                self.assertEqual(EspBridge._find_port("/dev/ttyUSB0"), want)
+        self.assertEqual(EspBridge._find_port("COM9"), "COM9")
 
     def test_unknown_lines_do_not_crash(self):
         for line in ("J,3", "OK:TURN=L", "GYRO:OK bias=1.0", "::", "PONG", "ERR:POL_AUTO HIGH=8/8 - x"):

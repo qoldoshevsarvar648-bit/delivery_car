@@ -1,6 +1,6 @@
-# Delivery Car — Kinect + ESP32 Avtonom Robot Platformasi
+# Delivery Car — HP60C + ESP32 Avtonom Robot Platformasi
 
-Ikki motorli (markaziy differensial haydovchi + 4 ta burchakda erkin caster g'ildirakchalar), 8-kanalli IR chiziq datchigi (`D1..D8`) va **Xbox 360 Kinect** (RGB kamera + 3D chuqurlik LiDAR + akselerometr) asosidagi avtonom yetkazib berish (delivery) roboti.
+Ikki motorli (markaziy differensial haydovchi + 4 ta burchakda erkin caster g'ildirakchalar), 8-kanalli IR chiziq datchigi (`D1..D8`) va **Angstrong Nuwa-HP60C** (rangli + 3D chuqurlik kamerasi) asosidagi avtonom yetkazib berish (delivery) roboti.
 
 ---
 
@@ -24,9 +24,9 @@ Ikki motorli (markaziy differensial haydovchi + 4 ta burchakda erkin caster g'il
 |---|---|
 | `esp32_line_follower/` | **Asosiy ESP32 proshivkasi:** 8-kanalli IR sensor (`D1..D8`) orqali 200 Hz PID chiziq kuzatish + 2× BTS7960 boshqaruvi + USB Serial buyruqlari |
 | `esp32_motor_controller/` | Faqat 2× BTS7960 / L298N motor drayverlari uchun oddiy Serial kontroller (`M,<L>,<R>`) |
-| `kinect_robot/` | **Raspberry Pi 3:** `libfreenect` orqali Kinect chuqurlik (LiDAR), RGB/IR kamera, tilt/akselerometr, o'zbekcha `espeak-ng` ovoz va `:8080` API |
-| `dashboard/` | **Yagona veb-interfeys (`:8090`):** RGB/Chuqurlik/2D Xarita/Yonma-yon oqim, jonli `D1..D8` monitor, `W/A/S/D` haydash, YOLO, Gapirish, **LiDAR + Odamdan Avto-Himoya** va **bekatlar bo'yicha yetkazib berish** (`routes.json`) |
-| `pc_yolo/` | **Kompyuterdagi YOLO serveri (`:8765`):** `yolo11n_640.onnx` (640×480; yo'q bo'lsa `yolov8n_640.onnx`) orqali tez obyekt aniqlash |
+| `dashboard/` | **Raspberry Pi 3 dagi yagona dastur (`:8090`):** kamera tasviri / chuqurlik / 2D xarita, `D1..D8` monitor, `W/A/S/D` haydash, o'zbekcha ovoz (`espeak-ng`), **LiDAR avto-himoya**, motor kalibrovkasi va **bekatlar bo'yicha yetkazib berish** (`routes.json`) |
+| `dashboard/depth_cam.py` | HP60C drayveri: zavod SDK'sisiz, oddiy USB (UVC) kamera sifatida o'qiydi |
+| `dashboard/perception.py` | Chuqurlik kadridan pol / to'siq / zina masofasini hisoblash |
 | `requirements.txt` | Kompyuter uchun kerakli Python kutubxonalari |
 
 ---
@@ -46,20 +46,14 @@ pip install -r requirements.txt
 
 ### 3. Raspberry Pi ni sozlash
 ```bash
-# 1) Kinect drayveri va kinect-robot servisini o'rnatish (bir marta):
-cd ~/delivery_car/kinect_robot && bash setup_pi.sh
-
-# 2) Yagona dashboard servisini (8090 port) o'rnatish va yoqish:
 cd ~/delivery_car && bash dashboard/install_pi_service.sh
 ```
 Brauzerda oching: `http://<raspberry-pi-ip>:8090` *(masofaviy ulanish uchun Tailscale orqali Pi IP si; sheriklarga ham Tailscale Admin Console → Share orqali ruxsat berish mumkin).*
 
-### 4. Kompyuterda YOLO serverini yoqish (ixtiyoriy)
-```powershell
-cd pc_yolo
-.\start_yolo_server.bat
-```
-Raspberry Pi dagi `kinect_robot/config.json` da `"yolo": true` va `"yolo_server": "http://<kompyuter-ip>:8765"` ko'rsatiladi. Server o'chiq bo'lsa ham Pi chuqurlik sensori bilan ishlashda davom etadi.
+### 4. Kamerani sozlash
+HP60C ni Pi'ning USB portiga ulang (USB `3482:6723`; drayver kerak emas). Robotni tekis polga qo'yib, saytda **POLDAN AVTOMATIK O'LCHASH** ni bosing: kamera balandligi va burchagi o'lchanib, `dashboard/depth_cam.json` ga yoziladi. Kamera joyi o'zgarsa, qayta o'lchang.
+
+Kamera ~0.3 m dan yaqin va ~4 m dan uzoq narsani, shuningdek oyna va juda qora/yaltiroq sirtlarni ko'rmasligi mumkin.
 
 ---
 
@@ -71,7 +65,7 @@ Robot chiziqlar tarmog'i bo'yicha bekatdan bekatga boradi. Enkoder kerak emas.
 2. **Xarita:** `dashboard/routes.json` da tugunlar (`x`, `y` metrda, `tag` raqami, `station`) va yo'llar yoziladi. Burilish yo'nalishi koordinatalardan hisoblanadi.
 3. **Dashboard:** "Yetkazib berish" kartasida robot turgan joy, qaragan tomoni va manzil tanlanib, **YUBOR** bosiladi.
 4. **ESP32:** `JNC,1` rejimida har bir ko'ndalang chiziqda to'xtab `J,<n>` yuboradi. Pi `TURN,<L|R|S|B>` bilan javob beradi, manzilda esa `S` yuboradi.
-5. **Kinect:** AprilTag belgilarini 3 kadr/s tekshiradi. Chorraha sezilmay qolsa, keyingi belgi bo'yicha hisobni tuzatadi.
+5. **Kamera:** AprilTag belgilarini 3 kadr/s tekshiradi. Chorraha sezilmay qolsa, keyingi belgi bo'yicha hisobni tuzatadi.
 
 Giroskop (ixtiyoriy, MPU-6050): `SDA = GPIO 16`, `SCL = GPIO 17`, `VCC = 3.3V`, proshivkada `USE_MPU6050 1`. Giroskopsiz burilish vaqt va markaziy datchiklar (D4/D5) bo'yicha tugaydi.
 
@@ -93,7 +87,6 @@ Sinov (apparatsiz): `python dashboard/test_route.py`
 - **Motor deadzone:** `minPwm = 115`, `baseSpeed = 135`, `maxSpeed = 200`.
 - **Raspberry Pi 3B quvvati:** Barqaror **5V 3A** DC-DC manba va qalin quvvat kabeli ishlating (aks holda `throttled=0x50005` tufayli CPU sekinlashadi).
 - **Raspberry Pi 3B Wi-Fi:** Faqat **2.4 GHz** va **`WPA2-Personal`** rejimida ishlaydi (`WPA2/WPA3` aralash rejimiga ulanmasligi mumkin).
-- **USB qisqartirish (tavsiya):** Pi 3 USB shinasi tiqilmasligi uchun `kinect_robot/config.json` da `"audio": false`, `"step": 3`, `"web_fps": 6` saqlang.
 
 ---
 

@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Unified Robot Dashboard Server (Kinect + ESP32 Line Follower).
+"""Robot boshqaruv paneli: HP60C chuqurlik kamerasi (LiDAR himoyasi) + ESP32.
 
-Runs on either:
-  - Raspberry Pi: python3 server.py --port 8090
-    (talks to local kinect-robot.service on 127.0.0.1:8080 and ESP32 on /dev/ttyUSB0)
-  - Windows PC:   python server.py --port 8090 --pi-host <PI_IP>
+Raspberry Pi'da: python3 server.py --port 8090
 """
 import argparse
 from collections import deque
+import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,8 +15,7 @@ import signal
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, urlencode, urlparse
-import urllib.request
+from urllib.parse import parse_qs, urlparse
 
 try:
     import serial
@@ -32,11 +29,24 @@ sys.path.insert(0, HERE)
 
 from route import RouteError, RouteMap   # noqa: E402
 from mission import Mission              # noqa: E402
+from calib import Calibrator             # noqa: E402
+from speech import Speaker               # noqa: E402
+
+CALIB_PATH = os.path.join(HERE, "calib.json")
+DEPTH_PATH = os.path.join(HERE, "depth_cam.json")     # kamera balandligi va burchagi
 
 SENS_RE = re.compile(
     r"SENS:([01]{8})\s+CNT:(\d+)\s+ERR:([+-]?\d+(?:\.\d+)?)\s+L:(-?\d+)\s+R:(-?\d+)\s+MODE:(\w+)"
     r"(?:\s+JN:(\d+))?(?:\s+YAW:([+-]?\d+(?:\.\d+)?))?(?:\s+POL:([01]))?(?:\s+SRC:(CAM|IR))?"
 )
+
+DEPTH_IMPORT_ERROR = None
+try:
+    from depth_cam import ColorCapture, DepthCamera
+    from markers import MarkerDetector
+except ImportError as _e:                # noqa
+    DepthCamera = None
+    DEPTH_IMPORT_ERROR = "numpy/OpenCV o'rnatilmagan (sudo apt install python3-opencv): %s" % _e
 
 LINE_CAM_IMPORT_ERROR = None
 try:                                     # Pi'da: sudo apt install python3-opencv
@@ -263,10 +273,19 @@ class EspBridge:
     def _after_reset(self):
         self.send("MON,1")
 
+    @staticmethod
+    def _find_port(port):
+        """USB uzilib qaytsa ESP32 boshqa nom olishi mumkin (ttyUSB0 -> ttyUSB1). Yagona bo'lsa - o'shani olamiz."""
+        if port.startswith("/dev/tty") and not os.path.exists(port):
+            found = glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*")
+            if len(found) == 1:
+                return found[0]
+        return port
+
     def _run(self):
         while self.running:
             with self.lock:
-                port = self.port
+                port = wanted = self.port
             if not port:
                 with self.lock:
                     self.connected = False
@@ -280,9 +299,10 @@ class EspBridge:
                 time.sleep(1.5)
                 continue
 
+            port = self._find_port(port)
             ser = None
             try:
-                # exclusive: portni kinect-robot ham ochsa, ikkisi bir-birining buyrug'ini buzadi
+                # exclusive: portni boshqa dastur ham ochsa, ikkisi bir-birining buyrug'ini buzadi
                 ser = serial.Serial(port, self.baud, timeout=0.2, write_timeout=0.5, exclusive=True)
                 time.sleep(1.6)
                 ser.reset_input_buffer()
@@ -298,7 +318,7 @@ class EspBridge:
                 buf = b""
                 while self.running:
                     with self.lock:
-                        if self.port != port:
+                        if self.port != wanted:
                             break
                     chunk = ser.read(ser.in_waiting or 1)
                     if not chunk:
@@ -352,13 +372,12 @@ class LidarGuard:
     - 3 kadr medianasi: bitta shovqinli kadr robotni to'xtatmaydi;
     - gisterezis: to'xtash darhol, qayta yurish esa yo'l chegaradan HYST metr ortiq
       ochilib, RELEASE_S soniya shunday tursa;
-    - Kinect ~0.8 m dan yaqinni ko'rmaydi: yaqinlashgan to'siq kadrdan "yo'qolsa",
+    - kamera ~0.3 m dan yaqinni ko'rmaydi: yaqinlashgan to'siq kadrdan "yo'qolsa",
       bu yo'l ochildi degani emas (blind ulushi bo'yicha aniqlanadi).
     """
 
     HYST = 0.20
     RELEASE_S = 0.6
-    FAR = 99.0
 
     def __init__(self):
         self.reset()
@@ -372,20 +391,7 @@ class LidarGuard:
         self._near_t = -1e9
         self._base_blind = 0.40
 
-    @staticmethod
-    def _living(st):
-        best = None
-        for d in st.get("objects") or []:
-            if d.get("group") not in ("tirik", "living"):
-                continue
-            ld = d.get("fwd") if d.get("fwd") is not None else d.get("dist")
-            if ld is None or ld <= 0 or (d.get("x") is not None and abs(float(d["x"])) > 0.45):
-                continue
-            if best is None or float(ld) < best[1]:
-                best = (d.get("uz") or d.get("name") or "odam", float(ld))
-        return best
-
-    def _level(self, front, cliff, living, hidden, stop_d, slow_d, margin):
+    def _level(self, front, cliff, hidden, stop_d, slow_d, margin):
         # max_range (4 m) dan oshib ketmasin, aks holda cheklov hech qachon bo'shamaydi
         def lim(v):
             return min(v + margin, 3.9)
@@ -393,16 +399,16 @@ class LidarGuard:
         if front < lim(stop_d) or cliff < lim(stop_d + 0.15):
             return 0.0, f"TO'SIQ/CHUQURLIK ({min(front, cliff):.2f} m) — to'xtatildi"
         if hidden:
-            return 0.0, "To'siq juda yaqin (Kinect ko'rmaydigan zona) — to'xtatildi"
-        if living < lim(1.2):
-            return 0.0, f"Oldinda {self.living_name} ({living:.2f} m) — kutyapti"
+            return 0.0, "To'siq juda yaqin (kamera ko'rmaydigan zona) — to'xtatildi"
         if front < lim(slow_d):
             return 0.5, f"Oldinda to'siq ({front:.2f} m) — sekinlashdi"
-        if living < lim(2.2):
-            return 0.5, f"Oldinda {self.living_name} ({living:.2f} m) — sekinlashdi"
         return 1.0, f"Yo'l ochiq ({front:.2f} m)"
 
-    living_name = "odam"
+    def camera_lost(self):
+        """Kamera ish paytida uzildi: ko'r-ko'rona yurmaymiz. Qaytgach odatdagi tasdiqlash bilan ochiladi."""
+        self.scale, self._up_since = 0.0, None
+        self.reason = "Kamera uzildi — to'xtatildi"
+        self.hist.clear()
 
     def update(self, st, stop_d, slow_d, now):
         seq = st.get("seq")
@@ -415,12 +421,9 @@ class LidarGuard:
             v = st.get(key)
             return default if v is None else float(v)
 
-        liv = self._living(st)
-        if liv:
-            self.living_name = liv[0]
-        self.hist.append((num("front", 4.0), num("cliff", 4.0), liv[1] if liv else self.FAR, num("blind", 0.0)))
+        self.hist.append((num("front", 4.0), num("cliff", 4.0), num("blind", 0.0)))
         mid = (len(self.hist) - 1) // 2
-        front, cliff, living, blind = [sorted(v)[mid] for v in zip(*self.hist)]
+        front, cliff, blind = [sorted(v)[mid] for v in zip(*self.hist)]
 
         if front < slow_d:
             self._near_t = now
@@ -429,7 +432,7 @@ class LidarGuard:
         recently_near = self.scale < 1.0 or now - self._near_t < 2.0
         hidden = blind >= 0.85 or (recently_near and blind > max(0.70, self._base_blind + 0.10))
 
-        args = (front, cliff, living, hidden, stop_d, slow_d)
+        args = (front, cliff, hidden, stop_d, slow_d)
         level, reason = self._level(*args, 0.0)
         if level < self.scale:
             self.scale, self.reason, self._up_since = level, reason, None
@@ -448,21 +451,19 @@ class LidarGuard:
         return self.scale
 
 
-class KinectPoller:
-    """Polls KinectRobotPi /status and optionally guards ESP32 line mode."""
+class SafetyLoop:
+    """Chuqurlik kamerasi masofalari bo'yicha ESP32 tezligini cheklaydi (LiDAR himoyasi)."""
 
-    def __init__(self, pi_host, pi_port, esp):
+    def __init__(self, cam, esp, markers=None):
         self.lock = threading.Lock()
-        self.pi_host = pi_host
-        self.pi_port = int(pi_port)
+        self.cam = cam                # DepthCamera yoki None (kutubxona yo'q)
+        self.markers = markers        # MarkerDetector yoki None
         self.esp = esp
         self.running = False
         self._thread = None
 
         self.ok = False
-        self.error = "Ulanmoqda..."
-        self.status = {}
-        self.last_ok_t = 0.0
+        self.last_ok_t = 0.0          # 0 - kamera hali biror marta ham ishlamagan
 
         self.guard_enabled = True
         self.stop_dist = 0.85
@@ -474,20 +475,10 @@ class KinectPoller:
         self._sync_lock = threading.RLock()
         self._last_sent_scale = None
         self._last_sent_t = 0.0
-        self.auto_rgb = True
-        self._last_rgb_req = 0.0
         self.mission = None          # main() da o'rnatiladi
-
-    def base_url(self):
-        with self.lock:
-            return f"http://{self.pi_host}:{self.pi_port}"
 
     def configure(self, data):
         with self.lock:
-            if "pi_host" in data and str(data["pi_host"]).strip():
-                self.pi_host = str(data["pi_host"]).strip()
-            if "pi_port" in data:
-                self.pi_port = max(1, min(65535, int(data["pi_port"])))
             if "guard_enabled" in data:
                 self.guard_enabled = bool(data["guard_enabled"])
             if "stop_dist" in data:
@@ -498,7 +489,7 @@ class KinectPoller:
 
     def start(self):
         self.running = True
-        self._thread = threading.Thread(target=self._run, name="kinect-poller", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="safety", daemon=True)
         self._thread.start()
 
     def stop(self):
@@ -512,8 +503,8 @@ class KinectPoller:
         cmd = (cmd or "").strip()
         with self._sync_lock:
             if cmd in ("GO", "LINE"):
-                if time.time() - self.last_ok_t > 2.0:
-                    self.guard.reset()          # Kinect yo'q: eski masofa bo'yicha bloklamaymiz
+                if not self.last_ok_t:
+                    self.guard.reset()          # kamera umuman yo'q: himoyasiz yurishga ruxsat
                 self.user_scale = 1.0
                 # Proshivka GO da tezlikni 1.0 ga qaytaradi - cheklovni shu zahoti birga yuboramiz
                 scale = self._target_scale()
@@ -561,7 +552,7 @@ class KinectPoller:
         if l <= 0 or r <= 0:
             return None
         with self.lock:
-            if not self.guard_enabled or not self.ok:
+            if not self.guard_enabled or not self.last_ok_t:
                 return None
         if self.guard.scale > 0.0:
             return None
@@ -574,6 +565,9 @@ class KinectPoller:
         if st:
             with self._sync_lock:
                 self.guard.update(st, stop_d, slow_d, time.time())
+        elif self.last_ok_t:
+            with self._sync_lock:
+                self.guard.camera_lost()
         self.sync_speed()
 
         esp_snap = self.esp.snapshot()
@@ -581,74 +575,39 @@ class KinectPoller:
         if not enabled:
             reason = "Himoya o'chirilgan"
         elif not esp_snap["connected"]:
-            reason = "Kinect yoki ESP32 kutilmoqda"
+            reason = "ESP32 kutilmoqda"
         elif esp_snap["mode"] not in ACTIVE_MODES:
             reason = f"Kutishda ({esp_snap['mode']})"
         else:
             shown = self.guard.scale
-            reason = self.guard.reason if st else "Kinect javob bermayapti - oxirgi holat saqlanyapti"
+            reason = self.guard.reason if self.last_ok_t else "Chuqurlik kamerasi yo'q - himoyasiz"
         with self.lock:
             self.guard_scale = shown
             self.guard_reason = reason
 
     def _run(self):
         while self.running:
-            url = self.base_url() + "/status"
-            st = None
-            try:
-                with urllib.request.urlopen(url, timeout=1.2) as resp:
-                    st = json.loads(resp.read().decode("utf-8"))
-                with self.lock:
-                    self.ok = True
-                    self.error = None
-                    self.status = st
+            st = self.cam.status() if self.cam is not None else None
+            if st is not None and not st["ok"]:
+                st = None
+            with self.lock:
+                self.ok = st is not None
+                if self.ok:
                     self.last_ok_t = time.time()
-                if self.auto_rgb and st.get("video") == "off" and (time.time() - self._last_rgb_req) > 5.0:
-                    self._last_rgb_req = time.time()
-                    try:
-                        urllib.request.urlopen(self.base_url() + "/cmd?video=rgb", timeout=1.2).read()
-                    except Exception:
-                        pass
-            except Exception as e:
-                with self.lock:
-                    self.ok = False
-                    self.error = str(e)
             self._update_guard(st)
-            if self.mission is not None and st:
+            if self.mission is not None and self.markers is not None:
                 try:
-                    self.mission.on_markers(st.get("markers", []))
-                except Exception:
+                    self.mission.on_markers(self.markers.current())
+                except Exception:           # noqa - belgi xatosi himoyani to'xtatmasin
                     pass
             time.sleep(0.12)
 
     def snapshot(self):
+        depth = self.cam.status() if self.cam is not None else {"ok": False, "error": DEPTH_IMPORT_ERROR}
+        depth["markers"] = self.markers.current() if self.markers is not None else []
         with self.lock:
-            st = self.status
             return {
-                "kinect": {
-                    "ok": self.ok,
-                    "pi_host": self.pi_host,
-                    "pi_port": self.pi_port,
-                    "error": self.error,
-                    "sensor": st.get("sensor", "Ulanmagan"),
-                    "front": st.get("front"),
-                    "cliff": st.get("cliff"),
-                    "blind": st.get("blind"),
-                    "pitch": st.get("pitch"),
-                    "roll": st.get("roll"),
-                    "tilt": st.get("tilt"),
-                    "auto_tilt": st.get("auto_tilt"),
-                    "video": st.get("video"),
-                    "fps": st.get("fps"),
-                    "sectors": st.get("sectors", []),
-                    "objects": st.get("objects", []),
-                    "yolo": st.get("yolo", {}),
-                    "speech": st.get("speech", {}),
-                    "sensors": st.get("sensors", []),
-                    "mode": st.get("mode"),
-                    "markers": st.get("markers", []),
-                    "markers_status": st.get("markers_status", {}),
-                },
+                "depth": depth,
                 "guard": {
                     "enabled": self.guard_enabled,
                     "stop_dist": self.stop_dist,
@@ -657,8 +616,6 @@ class KinectPoller:
                     "reason": self.guard_reason,
                 },
                 "config": {
-                    "pi_host": self.pi_host,
-                    "pi_port": self.pi_port,
                     "serial_port": self.esp.port,
                     "guard_enabled": self.guard_enabled,
                     "stop_dist": self.stop_dist,
@@ -672,7 +629,7 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(poller, esp, linecam=None):
+def make_handler(poller, esp, linecam=None, calib=None, speaker=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -709,6 +666,8 @@ def make_handler(poller, esp, linecam=None):
                 snap["mission"] = poller.mission.snapshot() if poller.mission else None
                 snap["line_cam"] = (linecam.snapshot() if linecam is not None
                                     else {"ok": False, "error": LINE_CAM_IMPORT_ERROR})
+                snap["calib"] = calib.snapshot() if calib is not None else None
+                snap["speech"] = speaker.status() if speaker is not None else None
                 snap["ts"] = time.time()
                 self._send_json(200, snap)
                 return
@@ -727,47 +686,46 @@ def make_handler(poller, esp, linecam=None):
                     self._send_json(503, {"ok": False, "error": "kadr yo'q"})
                 return
 
-            if u.path == "/api/kinect/frame.jpg":
+            if u.path in ("/api/depth/frame.jpg", "/api/depth/stream"):
                 view = parse_qs(u.query).get("v", ["camera"])[0]
                 if view not in ("camera", "depth", "map"):
                     view = "camera"
-                url = f"{poller.base_url()}/frame.jpg?v={view}"
-                try:
-                    with urllib.request.urlopen(url, timeout=2.5) as resp:
-                        data = resp.read()
+                if u.path.endswith("stream"):
+                    self._stream(view)
+                    return
+                data = poller.cam.view(view)[0] if poller.cam is not None else None
+                if data:
                     self._send_bytes(200, data, "image/jpeg")
-                except Exception as e:
-                    self._send_json(503, {"ok": False, "error": str(e)})
-                return
-
-            if u.path == "/api/kinect/stream":
-                view = parse_qs(u.query).get("v", ["camera"])[0]
-                if view not in ("camera", "depth", "map"):
-                    view = "camera"
-                url = f"{poller.base_url()}/stream.mjpg?v={view}"
-                try:
-                    with urllib.request.urlopen(url, timeout=15.0) as resp:
-                        ctype = resp.headers.get("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                        self.send_response(200)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Cache-Control", "no-store")
-                        self.end_headers()
-                        while poller.running:
-                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
-                except Exception:
-                    try:
-                        self.send_error(503, "Kinect stream mavjud emas")
-                    except Exception:
-                        pass
+                else:
+                    self._send_json(503, {"ok": False, "error": "kadr yo'q"})
                 return
 
             self._send_json(404, {"ok": False, "error": "Topilmadi"})
+
+        def _stream(self, view):
+            """MJPEG oqimi. Kamera uzilsa oqim yopiladi - brauzer o'zi qayta ulanadi."""
+            cam = poller.cam
+            if cam is None or not cam.ok:
+                self._send_json(503, {"ok": False, "error": "kamera ishlamayapti"})
+                return
+            self.close_connection = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                last = -1
+                while poller.running and cam.ok:
+                    if cam.seq == last:
+                        time.sleep(0.02)
+                        continue
+                    data, last = cam.view(view)
+                    if data:
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                                         % len(data) + data + b"\r\n")
+                    time.sleep(0.1)
+            except OSError:                 # brauzer vkladkani yopdi
+                pass
 
         def do_POST(self):
             u = urlparse(self.path)
@@ -780,6 +738,8 @@ def make_handler(poller, esp, linecam=None):
             if u.path == "/api/esp/cmd":
                 cmd = str(data.get("cmd", "")).strip()
                 drive_id = str(data.get("drive") or "")
+                if calib is not None and cmd not in ("PING", "READ"):
+                    calib.abort()       # STOP, GO yoki qo'lda haydash kalibrovka yurishini to'xtatadi
                 block = poller.manual_block(cmd)
                 if drive_id and cmd.startswith("M,"):
                     # set_drive himoyani har takrorlashda o'zi tekshiradi (esp.drive_filter)
@@ -796,19 +756,30 @@ def make_handler(poller, esp, linecam=None):
                 self._send_json(200, {"ok": ok, "message": msg, "cmd": cmd})
                 return
 
-            if u.path == "/api/kinect/cmd":
-                if data.get("video") in ("off", "ir"):
-                    poller.auto_rgb = False
-                elif data.get("video") == "rgb":
-                    poller.auto_rgb = True
-                qs = urlencode({k: str(v) for k, v in data.items()})
-                url = f"{poller.base_url()}/cmd?{qs}"
+            if u.path == "/api/depth":
+                cam = poller.cam
                 try:
-                    with urllib.request.urlopen(url, timeout=2.5) as resp:
-                        body = json.loads(resp.read().decode("utf-8"))
-                    self._send_json(200, {"ok": True, "reply": body})
-                except Exception as e:
+                    if cam is None:
+                        raise ValueError(DEPTH_IMPORT_ERROR)
+                    if data.get("action") == "level":
+                        cam.level()
+                    else:
+                        cam.set_mount(data.get("height"), data.get("pitch"), data.get("roll"))
+                    self._send_json(200, {"ok": True, "depth": cam.status()})
+                except (TypeError, ValueError, OSError) as e:
                     self._send_json(200, {"ok": False, "error": str(e)})
+                return
+
+            if u.path == "/api/speech":
+                if speaker is None or not speaker.available:
+                    self._send_json(200, {"ok": False, "error": "espeak-ng o'rnatilmagan (sudo apt install espeak-ng)"})
+                    return
+                if "enabled" in data:
+                    speaker.set_enabled(data["enabled"])
+                    self._send_json(200, {"ok": True})
+                    return
+                ok = speaker.say(str(data.get("say", "")))
+                self._send_json(200, {"ok": ok, "error": None if ok else "ovoz o'chiq yoki navbat to'la"})
                 return
 
             if u.path == "/api/mission":
@@ -829,6 +800,32 @@ def make_handler(poller, esp, linecam=None):
                     self._send_json(200, {"ok": True, "mission": snap})
                 except RouteError as e:
                     self._send_json(200, {"ok": False, "error": str(e), "mission": m.snapshot()})
+                return
+
+            if u.path == "/api/calib":
+                action = data.get("action")
+                try:
+                    if action == "run":
+                        if poller.mission is not None and poller.mission.snapshot().get("state") == "running":
+                            raise ValueError("Avval missiyani bekor qiling")
+                        esp.end_drive()
+                        calib.run(data.get("left"), data.get("right"), data.get("seconds"))
+                    elif action == "go":
+                        if poller.mission is not None and poller.mission.snapshot().get("state") == "running":
+                            raise ValueError("Avval missiyani bekor qiling")
+                        esp.end_drive()
+                        calib.go(str(data.get("key", "")), data.get("value"))
+                    elif action == "abort":
+                        calib.abort()
+                    elif action == "record":
+                        calib.record(data.get("measured"), data.get("id"))
+                    elif action == "delete":
+                        calib.delete(data.get("id"))
+                    else:
+                        raise ValueError("action: run, go, abort, record yoki delete")
+                    self._send_json(200, {"ok": True, "calib": calib.snapshot()})
+                except (TypeError, ValueError) as e:
+                    self._send_json(200, {"ok": False, "error": str(e), "calib": calib.snapshot()})
                 return
 
             if u.path == "/api/linecam":
@@ -863,11 +860,14 @@ def make_handler(poller, esp, linecam=None):
 
 def parse_args():
     is_win = platform.system().lower().startswith("win")
-    p = argparse.ArgumentParser(description="Kinect + ESP32 Line Robot Unified Dashboard")
+    p = argparse.ArgumentParser(description="HP60C + ESP32 robot paneli")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8090)
-    p.add_argument("--pi-host", default=os.environ.get("PI_HOST", "127.0.0.1"))
-    p.add_argument("--pi-port", type=int, default=8080)
+    p.add_argument("--depth-cam", default=os.environ.get("DEPTH_CAM", "auto"),
+                   help="HP60C kamerasi: auto (USB 3482:6723 qidiriladi), /dev/videoN yoki off")
+    p.add_argument("--depth-width", type=int, choices=(160, 320, 640), default=int(os.environ.get("DEPTH_WIDTH", 320)),
+                   help="chuqurlik tasviri eni: kichigi USB'ni kamroq yuklaydi")
+    p.add_argument("--tag-size", type=float, default=0.10, help="AprilTag qora kvadrati tomoni (m)")
     p.add_argument("--serial-port", default=os.environ.get("ESP_SERIAL_PORT", "" if is_win else "/dev/ttyUSB0"))
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--routes", default=ROUTES_PATH, help="bekatlar va chorrahalar xaritasi (JSON)")
@@ -882,9 +882,18 @@ def parse_args():
 def main():
     args = parse_args()
     esp = EspBridge(args.serial_port, args.baud)
-    poller = KinectPoller(args.pi_host, args.pi_port, esp)
+    speaker = Speaker()
+    cam = markers = None
+    if DepthCamera is not None:
+        cam = DepthCamera(args.depth_cam, DEPTH_PATH, width=args.depth_width)
+        markers = MarkerDetector(
+            cam, tag_size=args.tag_size,
+            active=lambda: cam.viewed or (poller.mission is not None and poller.mission.state == "running"))
+    else:
+        print("Chuqurlik kamerasi o'chiq: " + DEPTH_IMPORT_ERROR, flush=True)
+    poller = SafetyLoop(cam, esp, markers)
     try:
-        poller.mission = Mission(esp, RouteMap.load(args.routes), say_url=poller.base_url,
+        poller.mission = Mission(esp, RouteMap.load(args.routes), say=speaker.say,
                                  go=lambda: poller.command("GO"))
         esp.listeners.append(poller.mission.on_esp_line)
         print("Xarita yuklandi: %s (%d tugun)" % (args.routes, len(poller.mission.map.nodes)), flush=True)
@@ -892,15 +901,21 @@ def main():
         print("Xarita yuklanmadi (%s): %s - missiya o'chiq" % (args.routes, e), flush=True)
     esp.drive_filter = lambda cmd: poller.manual_block(cmd) is not None
     esp.start()
+    if cam is not None:
+        cam.start()
+        markers.start()
     poller.start()
     linecam = None
     if LineCamera is not None:
-        linecam = LineCamera(esp, args.line_cam, flip=args.line_flip, min_contrast=args.line_contrast)
+        linecam = LineCamera(esp, args.line_cam, flip=args.line_flip, min_contrast=args.line_contrast,
+                             fallback=lambda: ColorCapture(cam) if cam is not None and cam.ok else None)
         linecam.start()
     else:
         print("Chiziq kamerasi o'chiq: " + LINE_CAM_IMPORT_ERROR, flush=True)
 
-    srv = DashboardServer((args.host, args.port), make_handler(poller, esp, linecam))
+    calib = Calibrator(esp, CALIB_PATH)
+
+    srv = DashboardServer((args.host, args.port), make_handler(poller, esp, linecam, calib, speaker))
 
     def _shutdown(signum, frame):
         poller.running = False
@@ -911,16 +926,20 @@ def main():
 
     print(
         f"Dashboard tayyor: http://localhost:{args.port} "
-        f"(Pi={args.pi_host}:{args.pi_port}, ESP={args.serial_port or 'ochiq'})",
+        f"(kamera={args.depth_cam}, ESP={args.serial_port or 'ochiq'})",
         flush=True,
     )
     try:
         srv.serve_forever()
     finally:
+        calib.abort()
         if linecam is not None:
             linecam.stop()
         poller.stop()
         esp.stop()
+        if cam is not None:
+            markers.stop()
+            cam.stop()
         srv.server_close()
 
 

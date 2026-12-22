@@ -31,7 +31,8 @@ CROSS_ROW_FRAC = 0.55        # qatorning 55% i qora bo'lsa - ko'ndalang chiziq (
 MAX_JUMP = 0.25              # qo'shni polosalardagi chiziq markazlari farqi (kadr eni ulushi)
 
 NONE, LINE, JUNCTION = 0, 1, 2
-SKIP_DEVICES = ("kinect", "bcm2835", "codec", "isp", "hevc", "rpivid", "pispbe", "rp1-cfe", "unicam")
+# HP60C ("ASJ ZNX_NVT") - chuqurlik kamerasi, uni depth_cam.py o'qiydi
+SKIP_DEVICES = ("znx_nvt", "hp60c", "bcm2835", "codec", "isp", "hevc", "rpivid", "pispbe", "rp1-cfe", "unicam")
 
 
 def _runs(on):
@@ -129,8 +130,9 @@ def overlay(res):
 class LineCamera(object):
     """Kamerani o'qiydi, chiziqni aniqlaydi va natijani ESP32 ga yuboradi (alohida oqimda)."""
 
-    def __init__(self, esp, device="auto", flip=False, min_contrast=14.0, fps=15):
+    def __init__(self, esp, device="auto", flip=False, min_contrast=14.0, fps=15, fallback=None):
         self.esp = esp
+        self.fallback = fallback      # () -> VideoCapture'ga o'xshash obyekt: alohida kamera bo'lmasa
         self.device = device
         self.flip = flip
         self.min_contrast = float(min_contrast)
@@ -159,7 +161,7 @@ class LineCamera(object):
                     name = f.read().strip().lower()
             except OSError:
                 continue
-            # Kinect (uni kinect-robot o'qiydi) va Pi'ning ichki kodek/ISP qurilmalari kamera emas
+            # Chuqurlik kamerasi va Pi'ning ichki kodek/ISP qurilmalari chiziq kamerasi emas
             if any(s in name for s in SKIP_DEVICES):
                 continue
             out.append(i)
@@ -179,7 +181,10 @@ class LineCamera(object):
                 self.opened = dev
                 return cap
             cap.release()             # masalan, Pi'ning ichki kodek qurilmalari kadr bermaydi
-        return None
+        cap = self.fallback() if self.fallback and self.device in ("auto", "") else None
+        if cap is not None:
+            self.opened = "HP60C"
+        return cap
 
     def start(self):
         if cv2 is None or self.device == "off":
@@ -201,8 +206,12 @@ class LineCamera(object):
                 if cap is None:
                     with self.lock:
                         self.ok = False
-                        self.error = ("USB kamera topilmadi" if self._candidates()
-                                      else "kamera ko'rsatilmagan (--line-cam 0)")
+                        if platform.system() != "Linux" and self.device in ("auto", ""):
+                            self.error = "kamera ko'rsatilmagan (--line-cam 0)"
+                        elif self._candidates():
+                            self.error = "USB kamera ochilmadi (band yoki kadr bermayapti)"
+                        else:
+                            self.error = "USB kamera ulanmagan"
                     time.sleep(2.0)
                     continue
                 with self.lock:

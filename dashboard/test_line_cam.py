@@ -136,7 +136,8 @@ class LineCameraLoopTest(unittest.TestCase):
         from line_cam import LineCamera
         esp = FakeEsp()
         cam = LineCamera(esp, device="0", fps=200, **kw)
-        cam._open = lambda: FakeCap(frames)
+        caps = [FakeCap(frames)]
+        cam._open = lambda: caps.pop() if caps else None   # bir marta ochiladi, qayta ochilmaydi
         cam.jpeg()                                   # panel ochiq: rasm ham tayyorlansin
         cam.running = True
         t = threading.Thread(target=cam._run, daemon=True)

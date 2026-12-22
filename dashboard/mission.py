@@ -6,13 +6,11 @@ Ishlash tartibi:
   2. ESP32 ga "JNC,1" (chorrahada to'xtash) va "GO" yuboriladi.
   3. ESP32 har bir ko'ndalang chiziqda to'xtab "J,<n>" yuboradi -> bu yerda yo'lning keyingi
      tuguni deb hisoblanadi va "TURN,<L|R|S|B>" javob qaytariladi; manzilda "S" (to'xtash).
-  4. Kinect AprilTag belgilari tekshiruv uchun: robot chorrahani o'tkazib yuborgan bo'lsa,
+  4. Kameradagi AprilTag belgilari tekshiruv uchun: robot chorrahani o'tkazib yuborgan bo'lsa,
      yo'ldagi keyingi belgi ko'ringanda hisob tuzatiladi; yo'lda yo'q belgi - ogohlantirish.
 """
 import threading
 import time
-from urllib.parse import urlencode
-import urllib.request
 
 from route import RouteError
 
@@ -21,12 +19,12 @@ TURN_UZ = {"L": "chapga", "R": "o'ngga", "S": "to'g'riga", "B": "orqaga", "STOP"
 
 
 class Mission(object):
-    def __init__(self, esp, route_map, say_url=None, resync_dist=0.8, go=None):
+    def __init__(self, esp, route_map, say=None, resync_dist=0.8, go=None):
         self.esp = esp
         # GO LiDAR himoyasi orqali yuborilishi kerak (aks holda proshivka SLOW ni 1.0 ga qaytaradi)
         self.go = go or (lambda: self.esp.send("GO"))
         self.map = route_map
-        self.say_url = say_url            # funksiya: () -> "http://pi:8080" (ovozli xabar uchun)
+        self._say = say or (lambda text: None)      # ovozli xabar
         self.resync_dist = resync_dist
         self.lock = threading.Lock()
         self.state = IDLE
@@ -44,17 +42,6 @@ class Mission(object):
         line = time.strftime("%H:%M:%S ") + msg
         self.log = (self.log + [line])[-30:]
         self.message = msg
-
-    def _say(self, text):
-        if not self.say_url:
-            return
-
-        def go():
-            try:
-                urllib.request.urlopen(self.say_url() + "/cmd?" + urlencode({"say": text}), timeout=2).read()
-            except Exception:
-                pass
-        threading.Thread(target=go, daemon=True).start()
 
     def _name(self, nid):
         return self.map.nodes[nid]["name"]
@@ -147,7 +134,7 @@ class Mission(object):
                 self._say("Yetib keldim: " + done_name)
 
     def on_markers(self, markers):
-        """Kinect /status dagi "markers" ro'yxati (poller har 0.25 s chaqiradi)."""
+        """Hozir ko'rinayotgan AprilTag belgilari (himoya sikli har 0.12 s chaqiradi)."""
         with self.lock:
             if self.state != RUNNING:
                 return

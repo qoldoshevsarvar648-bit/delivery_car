@@ -5,7 +5,7 @@
     python dashboard/make_tags.py --size-cm 10 --out tags
 
 Chop etishda masshtab 100% ("Actual size"), "Fit to page" EMAS: qora kvadrat aniq --size-cm
-bo'lishi kerak, aks holda Kinect masofani noto'g'ri hisoblaydi (kinect_robot config: tag_size).
+bo'lishi kerak, aks holda kamera masofani noto'g'ri hisoblaydi (server.py --tag-size).
 """
 import argparse
 import json

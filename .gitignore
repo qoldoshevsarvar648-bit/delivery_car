@@ -10,3 +10,4 @@ Thumbs.db
 venv/
 .env
 config.local.json
+dashboard/depth_cam.json
