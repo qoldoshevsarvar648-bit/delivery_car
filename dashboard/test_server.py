@@ -302,6 +302,19 @@ class DriveTest(unittest.TestCase):
         time.sleep(0.25)
         self.assertEqual(self.port.log[-1][1], "STOP")
 
+    def test_held_forward_stops_when_obstacle_appears(self):
+        blocked = []
+        self.esp.drive_filter = lambda cmd: "to'siq" if blocked else None
+        self.esp.set_drive("a", "M,140,140")
+        time.sleep(0.25)
+        blocked.append(1)                        # tugma hali bosilgan, oldinda to'siq paydo bo'ldi
+        time.sleep(0.25)
+        self.assertEqual(self.port.log[-1][1], "M,0,0")
+        blocked.clear()                          # yo'l ochildi - shu tugma bilan davom etadi
+        self.esp.set_drive("a", "M,140,140")
+        time.sleep(0.25)
+        self.assertEqual(self.port.log[-1][1], "M,140,140")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
