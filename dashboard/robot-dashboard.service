@@ -8,7 +8,7 @@ Type=simple
 User=__USER__
 SupplementaryGroups=video dialout audio
 WorkingDirectory=__DIR__/dashboard
-ExecStart=/usr/bin/python3 __DIR__/dashboard/server.py --host 0.0.0.0 --port 8090 --serial-port /dev/ttyUSB0
+ExecStart=/usr/bin/python3 __DIR__/dashboard/server.py --host 0.0.0.0 --port 8090 --depth-width 640 --depth-grid 240 --cam4k-preset 720p --serial-port /dev/ttyUSB0
 Restart=on-failure
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1

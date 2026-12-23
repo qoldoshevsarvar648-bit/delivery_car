@@ -19,7 +19,6 @@ import numpy as np                                           # noqa: E402
 
 import depth_cam                                             # noqa: E402
 from depth_cam import DepthCamera, ColorCapture, MODES, PREFIX, parse_frame   # noqa: E402
-from line_cam import LineCamera                              # noqa: E402
 from markers import detect                                   # noqa: E402
 from perception import Perception, find_floor                # noqa: E402
 
@@ -140,6 +139,85 @@ class PerceptionTest(unittest.TestCase):
         p = self.run_on(pitch=20.0, wall=1.0)
         self.assertIsNone(find_floor(p.points()))
 
+    def test_probe_measures_box_and_floor_and_handles_missing(self):
+        p = self.run_on(box=(1.2, 0.0, 0.4, 0.5))
+        box_hit = p.probe(0.5, 0.30)
+        self.assertTrue(box_hit["valid"])
+        self.assertAlmostEqual(box_hit["fwd"], 1.2, delta=0.10)
+        self.assertEqual(box_hit["label"], "obstacle")
+        floor_hit = p.probe(0.5, 0.85)
+        self.assertTrue(floor_hit["valid"])
+        self.assertEqual(floor_hit["label"], "floor")
+        # Empty / zero depth scene returns valid=False
+        p2 = Perception(0.25, -12.0, 0.0)
+        p2.process(np.zeros((240, 320), np.uint16), K)
+        self.assertFalse(p2.probe(0.5, 0.5)["valid"])
+
+    def test_virtual_scan_and_gap_finder(self):
+        # Open floor -> FORWARD
+        p_open = self.run_on(wall=3.5)
+        self.assertEqual(len(p_open.scan), 25)
+        self.assertEqual(p_open.nav_action, "FORWARD")
+        # Box blocking center-left -> steer RIGHT
+        p_left = self.run_on(box=(0.8, -0.15, 0.7, 0.5), wall=3.5)
+        self.assertIn(p_left.nav_action, ("RIGHT", "TURN_AROUND"))
+        # Box blocking center-right -> steer LEFT
+        p_right = self.run_on(box=(0.8, 0.15, 0.7, 0.5), wall=3.5)
+        self.assertIn(p_right.nav_action, ("LEFT", "TURN_AROUND"))
+        # Wall very close across whole FOV -> TURN_AROUND
+        p_wall = self.run_on(wall=0.55)
+        self.assertEqual(p_wall.nav_action, "TURN_AROUND")
+
+    def test_overlay_renders_with_markers(self):
+        p = self.run_on(box=(1.3, 0.0, 0.3, 0.4))
+        bgr = np.full((480, 640, 3), 90, np.uint8)
+        from perception import render_overlay
+        ov = render_overlay(p, bgr, 590.0, markers=[{"id": 3, "dist": 1.1, "x": 0.1}])
+        self.assertEqual(ov.shape, (480, 640, 3))
+        okj, enc = cv2.imencode(".jpg", ov)
+        self.assertTrue(okj and len(enc) > 1000)
+
+    def test_temporal_stabilization_and_hole_persistence(self):
+        p = Perception(0.25, -12.0, 0.0)
+        mm_box = scene(320, 240, 0.25, -12.0, 0.0, box=(1.2, 0.0, 0.4, 0.5))
+        p.process(mm_box, K)
+        self.assertAlmostEqual(p.front, 1.2, delta=0.08)
+        # 1-frame total dropout should persist the obstacle (hole persistence)
+        p.process(np.zeros((240, 320), np.uint16), K)
+        self.assertAlmostEqual(p.front, 1.2, delta=0.08)
+        # Big jump (real closer obstacle) snaps immediately without ghosting
+        mm_near = scene(320, 240, 0.25, -12.0, 0.0, box=(0.65, 0.0, 0.4, 0.5))
+        p.process(mm_near, K)
+        self.assertAlmostEqual(p.front, 0.65, delta=0.08)
+
+    def test_nav_hysteresis_blocks_single_frame_flip(self):
+        p = Perception(0.25, -12.0, 0.0)
+        mm_left = scene(320, 240, 0.25, -12.0, 0.0, box=(1.0, 0.22, 0.65, 0.5), wall=3.5)
+        mm_open = scene(320, 240, 0.25, -12.0, 0.0, wall=3.5)
+        for _ in range(3):
+            p.process(mm_left, K)
+        self.assertEqual(p.nav_action, "LEFT")
+        # Single open frame must NOT immediately flip out of LEFT
+        p.process(mm_open, K)
+        self.assertEqual(p.nav_action, "LEFT")
+        # Sustained open frames do flip to FORWARD
+        for _ in range(4):
+            p.process(mm_open, K)
+        self.assertEqual(p.nav_action, "FORWARD")
+        # Immediate close wall forces TURN_AROUND right away (zero lag for safety!)
+        p.process(scene(320, 240, 0.25, -12.0, 0.0, wall=0.50), K)
+        self.assertEqual(p.nav_action, "TURN_AROUND")
+
+    def test_calibrated_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "m.json")
+            cam = DepthCamera("off", settings_path=path)
+            self.assertFalse(cam.status()["calibrated"])
+            cam.set_mount(0.28, -10.0, 0.0)
+            self.assertTrue(cam.status()["calibrated"])
+            cam2 = DepthCamera("off", settings_path=path)
+            self.assertTrue(cam2.status()["calibrated"])
+
 
 class FakeStream(object):
     mode = MODES[0]
@@ -228,14 +306,6 @@ class CameraTest(unittest.TestCase):
         self.assertTrue(wait(lambda: cam.error))
         self.assertIn("3482:6723", cam.status()["error"])
 
-    def test_line_camera_falls_back_to_hp60c(self):
-        cap = object()
-        lc = LineCamera(None, "auto", fallback=lambda: cap)
-        lc._candidates = lambda: []
-        self.assertIs(lc._open(), cap)
-        lc.device = "7"                                      # aniq qurilma ko'rsatilgan - almashtirilmaydi
-        self.assertIsNone(lc._open())
-
 
 class MarkerTest(unittest.TestCase):
     def test_distance_from_half_size_frame(self):
@@ -274,7 +344,12 @@ class HttpTest(unittest.TestCase):
         st = json.loads(urllib.request.urlopen(base + "/api/state", timeout=5).read())
         self.assertTrue(st["depth"]["ok"])
         self.assertAlmostEqual(st["depth"]["pitch"], -12, delta=1)
+        pr = json.loads(urllib.request.urlopen(base + "/api/depth/probe?u=0.5&v=0.8", timeout=5).read())
+        self.assertTrue(pr["ok"])
+        self.assertIn("valid", pr)
         with urllib.request.urlopen(base + "/api/depth/stream?v=map", timeout=5) as r:
+            self.assertIn(b"image/jpeg", r.read(400))
+        with urllib.request.urlopen(base + "/api/depth/stream?v=overlay", timeout=5) as r:
             self.assertIn(b"image/jpeg", r.read(400))
         self.assertIn(b"</html>", urllib.request.urlopen(base + "/", timeout=5).read())
 

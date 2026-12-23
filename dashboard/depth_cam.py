@@ -30,7 +30,7 @@ try:
 except ImportError:          # pragma: no cover - Pi'da: sudo apt install python3-opencv
     cv2 = None
 
-from perception import Perception, find_floor, render_labels, render_map
+from perception import Perception, find_floor, render_labels, render_map, render_overlay
 
 VID, PID = "3482", "6723"
 PREFIX = 2560
@@ -149,7 +149,7 @@ def _ioctl(fd, req, arg):
 class V4l2Stream(object):
     """Xom V4L2 buferlarini o'qiydi (OpenCV bu kompozit kadrni oddiy JPEG deb buzib qo'yadi)."""
 
-    def __init__(self, path, modes=MODES, buffers=4, fps=10):
+    def __init__(self, path, modes=MODES, buffers=4, fps=None):
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         self.maps = []
         self.on = False
@@ -264,18 +264,20 @@ def find_devices(root="/sys/class/video4linux"):
 class DepthCamera(object):
     """Kamerani o'qiydi va masofalarni hisoblaydi (alohida oqimda)."""
 
-    PERIOD = 0.1                 # tahlil: ~10 marta/s (LiDAR himoyasi 0.12 s da o'qiydi)
-    STALE = 0.6                  # s: shundan eski kadr - kamera ishlamayapti deb hisoblanadi
+    PERIOD = 0.05                # tahlil: ~20 marta/s (USB doim bo'shatiladi!)
+    STALE = 1.0                  # s: shundan eski kadr - kamera ishlamayapti deb hisoblanadi
 
-    def __init__(self, device="auto", settings_path=None, opener=V4l2Stream, width=320):
+    def __init__(self, device="auto", settings_path=None, opener=V4l2Stream, width=320, target_w=160):
         self.device = device
-        self.modes = sorted(MODES, key=lambda m: m[2] != width)     # tanlangani birinchi, qolganlari zaxira
+        self.width = int(width) if int(width) in (160, 320, 640) else 320
+        self.modes = sorted(MODES, key=lambda m: m[2] != self.width)     # tanlangani birinchi, qolganlari zaxira
         self.settings_path = settings_path
         self._opener = opener
         self.lock = threading.Lock()
         self.running = False
         self._thread = None
-        self.per = Perception()
+        self._reopen = threading.Event()
+        self.per = Perception(target_w=target_w)
         self.error = None if cv2 is not None else NO_CV2
         self.opened = None
         self.fps = 0.0
@@ -284,8 +286,23 @@ class DepthCamera(object):
         self.color_fx = DEFAULT_COLOR_FX
         self._jpeg = None
         self._last_view = 0.0
+        self._last_proc = 0.0
         self._cache = {}
+        self.calibrated = False
         self._load()
+
+    def set_width(self, width):
+        """Jonli HP60C o'lchamini almashtirish: 160 / 320 / 640."""
+        w = int(width)
+        if w not in (160, 320, 640):
+            raise ValueError("HP60C eni faqat 160, 320 yoki 640 bo'lishi mumkin")
+        with self.lock:
+            if w == self.width:
+                return
+            self.width = w
+            self.modes = sorted(MODES, key=lambda m: m[2] != w)
+            self._cache.clear()
+        self._reopen.set()
 
     # ---------------- o'rnatilish sozlamalari ----------------
     def _load(self):
@@ -293,8 +310,9 @@ class DepthCamera(object):
             with open(self.settings_path, encoding="utf-8") as f:
                 self.per.set_mount(**{k: float(v) for k, v in json.load(f).items()
                                       if k in ("height", "pitch", "roll")})
+                self.calibrated = True
         except (OSError, TypeError, ValueError):
-            pass                 # fayl yo'q yoki buzilgan - standart qiymatlar
+            self.calibrated = False   # fayl yo'q yoki buzilgan - standart qiymatlar
 
     def set_mount(self, height=None, pitch=None, roll=None):
         p = self.per
@@ -305,6 +323,7 @@ class DepthCamera(object):
             raise ValueError("Balandlik 0.03-2 m, burchak -60..45°, og'ish -30..30° bo'lishi kerak")
         with self.lock:
             p.set_mount(height, pitch, roll)
+            self.calibrated = True
         if self.settings_path:
             tmp = self.settings_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -337,6 +356,7 @@ class DepthCamera(object):
 
     def stop(self):
         self.running = False
+        self._reopen.set()
         if self._thread:
             self._thread.join(3.0)
 
@@ -344,10 +364,12 @@ class DepthCamera(object):
         paths = find_devices() if self.device in ("auto", "") else [self.device]
         if not paths:
             raise OSError("HP60C ulanmagan (USB %s:%s topilmadi)" % (VID, PID))
+        with self.lock:
+            modes = list(self.modes)
         err = None
         for path in paths:
             try:
-                s = self._opener(path, self.modes)
+                s = self._opener(path, modes)
                 self.opened = path
                 return s
             except PermissionError:
@@ -360,6 +382,7 @@ class DepthCamera(object):
     def _run(self):
         stream = None
         while self.running:
+            self._reopen.clear()
             try:
                 stream = self._open()
                 self._loop(stream)
@@ -369,27 +392,31 @@ class DepthCamera(object):
                 if stream is not None:
                     stream.close()
                     stream = None
-            if self.running:
-                time.sleep(1.0)
+            if self.running and not self._reopen.is_set():
+                time.sleep(0.4)
 
     def _loop(self, stream):
         n, t_fps, last_good = 0, time.time(), time.time()
-        while self.running:
-            t0 = time.time()
-            buf = stream.read(1.0)
+        while self.running and not self._reopen.is_set():
+            buf = stream.read(0.5)
             bad = None
+            now = time.time()
             if buf is not None:
-                try:
-                    self.process(buf, stream.mode)
-                    last_good = time.time()
-                    n += 1
-                except ValueError as e:           # USB'da buzilgan bitta kadr
-                    bad = str(e)
-            if time.time() - last_good > 3.0:
+                if now - self._last_proc >= self.PERIOD:
+                    try:
+                        self.process(buf, stream.mode)
+                        self._last_proc = now
+                        last_good = now
+                        n += 1
+                    except ValueError as e:           # USB'da buzilgan bitta kadr
+                        bad = str(e)
+                else:
+                    # USB oqimi uzilmasligi uchun buferni muntazam bo'shatib turamiz
+                    last_good = now
+            if now - last_good > 3.0:
                 raise OSError(bad or "kamera kadr bermayapti (USB yoki quvvatni tekshiring)")
-            if time.time() - t_fps >= 1.0:
-                self.fps, n, t_fps = n / (time.time() - t_fps), 0, time.time()
-            time.sleep(max(0.0, self.PERIOD - (time.time() - t0)))
+            if now - t_fps >= 1.0:
+                self.fps, n, t_fps = n / max(1e-6, now - t_fps), 0, now
 
     def process(self, buf, mode):
         _, _, dw, dh = mode
@@ -397,9 +424,17 @@ class DepthCamera(object):
         with self.lock:
             self.per.process(mm, k)
             self._jpeg, self.color_fx = jpeg, color_fx
+            self.width = dw
             self.seq += 1
             self.ts = time.time()
             self.error = None
+
+    def probe(self, u, v):
+        """Normallashtirilgan (u, v) nuqtadagi 3D o'lchov."""
+        if not self.ok:
+            return {"valid": False, "u": round(float(u), 3), "v": round(float(v), 3), "label": "unknown"}
+        with self.lock:
+            return self.per.probe(u, v)
 
     # ---------------- natijalar ----------------
     @property
@@ -420,25 +455,39 @@ class DepthCamera(object):
                            cv2.IMREAD_REDUCED_GRAYSCALE_2 if reduced else cv2.IMREAD_COLOR)
         return (None if img is None else cv2.flip(img, 0)), seq
 
-    def view(self, name):
-        """Panel uchun JPEG: camera / depth / map. Bir kadr hamma tomoshabinga bir marta chiziladi."""
+    def view(self, name, markers=None):
+        """Panel uchun JPEG: camera / depth / map / overlay. Bir kadr hamma tomoshabinga bir marta chiziladi."""
         self._last_view = time.time()
         if not self.ok:
             return None, self.seq
-        hit = self._cache.get(name)
+        mkey = tuple((m.get("id"), m.get("dist"), m.get("x")) for m in (markers or ()))
+        ckey = (name, mkey) if name == "overlay" else name
+        hit = self._cache.get(ckey)
         if hit and hit[1] == self.seq:
             return hit
         if name == "camera":
             img, seq = self.color()
+        elif name == "overlay":
+            bgr, seq = self.color()
+            if bgr is None:
+                return None, seq
+            with self.lock:
+                img = render_overlay(self.per, bgr, self.color_fx, markers=markers)
         else:
             with self.lock:
                 seq = self.seq
                 img = render_map(self.per) if name == "map" else render_labels(self.per)
         if img is None:
             return None, seq
-        okj, data = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
-        self._cache[name] = (data.tobytes() if okj else None, seq)
-        return self._cache[name]
+        okj, data = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 74 if name == "overlay" else 72])
+        res = (data.tobytes() if okj else None, seq)
+        if name == "overlay":
+            self._cache[name] = res
+            if mkey:
+                self._cache[ckey] = res
+        else:
+            self._cache[ckey] = res
+        return res
 
     def status(self):
         p = self.per
@@ -448,10 +497,17 @@ class DepthCamera(object):
                 "ok": ok,
                 "error": None if ok else (self.error or "kadr kutilmoqda"),
                 "device": self.opened,
+                "width": self.width,
                 "seq": self.seq,
-                "front": p.front, "cliff": p.cliff, "blind": round(p.blind, 3),
+                "front": round(p.front, 2), "cliff": round(p.cliff, 2), "blind": round(p.blind, 3),
                 "sectors": [round(v, 2) for v in p.sectors],
+                "scan": [round(v, 2) for v in getattr(p, "scan", ())],
+                "best_angle": round(float(getattr(p, "best_angle", 0.0)), 1),
+                "best_dist": round(float(getattr(p, "best_dist", p.front)), 2),
+                "nav_action": getattr(p, "nav_action", "FORWARD"),
+                "nav_hint": getattr(p, "nav_hint", "Tayyor"),
                 "height": round(p.height, 3), "pitch": round(p.pitch, 1), "roll": round(p.roll, 1),
+                "calibrated": self.calibrated,
                 "fps": round(self.fps, 1) if ok else 0.0,
             }
 
